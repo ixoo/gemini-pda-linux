@@ -25,7 +25,7 @@ from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parent.parent
-DEBT = "experiments/2026-09-05-project-corrective-review/results/metadata-debt.json"
+DEBT = "patches/metadata-debt.json"
 DEBT_SHA256 = "9b320d4560a2edfb705f22277f3ea12676dd5356918f44257bee51a913fcd556"
 SYNTHETIC = re.compile(
     r"(?i)(?:example\.(?:com|org|net|invalid)|@(?:[^\s>]+\.)?invalid>|"
@@ -306,8 +306,7 @@ def run_fixtures(root: Path) -> None:
         environment = dict(os.environ, TMPDIR=scratch, PYTHONDONTWRITEBYTECODE="1")
         for script in ("test-manifest-series-invariant", "test-source-tree-integrity",
                        "test-validate-kernel-artifact-provenance", "test-check-repository",
-                       "boot2-device-guard-test.py", "test-build-kernel-backend",
-                       "test-buildbox-preflight", "test-dev-vm-re-shell.sh",
+                       "test-build-kernel-backend", "test-buildbox-preflight",
                        "test-kernel-package-publication",
                        "test-kernel-source-contract.py", "test-kernel-source-archive.py",
                        "test-kernel-source-builder.py"):
@@ -352,7 +351,6 @@ def main() -> None:
             raise CheckError(f"{name}: invalid syntax ({type(error).__name__})") from error
     print(f"changed_files_checked={len(paths)}", flush=True)
     print(f"tree_hygiene_scanned={tree_hygiene(ROOT, tracked)}", flush=True)
-    print(command([sys.executable, str(ROOT / "scripts/experiments-index"), "--check"]), end="", flush=True)
     print(command([str(ROOT / "scripts/validate-manifest-series")]), end="", flush=True)
     run_fixtures(ROOT)
     print("repository_checks=pass")

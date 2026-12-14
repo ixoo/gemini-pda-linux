@@ -7,16 +7,15 @@ readonly SCRIPT_DIR
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/build-kernel [--backend auto|buildbox|vm]
+Usage: ./scripts/build-kernel [--backend buildbox]
 
-Build the manifest-selected kernel on buildbox. If buildbox is unavailable,
-the build is deferred. "auto" is retained as an alias for buildbox; it never
-falls back to the VM. Use the VM only for an explicitly owner-requested build.
+Build the manifest-selected kernel on buildbox, an x86-64 Linux host reached over SSH.
+If it is unavailable, the build is deferred; nothing is built elsewhere. To build on
+the Linux machine you are on, use ./scripts/kernel build.
 
 Environment:
-  GEMINI_BUILD_BACKEND  buildbox, auto, or vm (default: buildbox)
+  BUILDBOX_HOST        SSH target (default: buildbox)
   KERNEL_PROFILE       Manifest profile
-  GEMINI_BUILD_EXPERIMENT=wifi-controller|gemian-reg06  Native diagnostic (Buildbox only)
   BUILD_MODULES=1      Build and package modules
   KERNEL_JOBS=N        Parallel build jobs
 EOF
@@ -27,54 +26,10 @@ die() {
   exit 1
 }
 
-backend="${GEMINI_BUILD_BACKEND:-buildbox}"
-if [[ "$#" -gt 0 ]]; then
-  case "$1" in
-    --backend=*) backend="${1#--backend=}"; shift ;;
-    --backend)
-      [[ "$#" -ge 2 ]] || die "--backend requires a value"
-      backend="$2"
-      shift 2
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *) die "unknown argument: $1" ;;
-  esac
-fi
-[[ "$#" -eq 0 ]] || die "unexpected arguments"
-
-experiment="${GEMINI_BUILD_EXPERIMENT:-}"
-case "${experiment}" in
-  "") ;;
-  wifi-controller|gemian-reg06)
-    [[ "${backend}" != vm ]] || die "native diagnostic experiment requires buildbox"
-    [[ -z "${KERNEL_PROFILE:-}" && "${BUILD_MODULES:-0}" == 0 ]] || \
-      die "native diagnostic experiment does not accept manifest profiles or modules"
-    ;;
-  *) die "unknown build experiment: ${experiment}" ;;
+case "$*" in
+  ""|"--backend buildbox"|"--backend=buildbox") ;;
+  -h|--help) usage; exit 0 ;;
+  *) die "unexpected arguments; see --help" ;;
 esac
-
-case "${backend}" in
-  auto|buildbox)
-    "${SCRIPT_DIR}/buildbox" available || \
-      die "buildbox is unavailable; kernel build deferred (VM builds require an explicit owner request)"
-    backend=buildbox
-    ;;
-  vm) ;;
-  *) die "backend must be auto, buildbox, or vm" ;;
-esac
-
-case "${backend}" in
-  buildbox)
-    if [[ "${experiment}" == wifi-controller ]]; then
-      exec "${SCRIPT_DIR}/buildbox" build-wifi-controller-kernel
-    fi
-    if [[ "${experiment}" == gemian-reg06 ]]; then
-      exec "${SCRIPT_DIR}/buildbox" build-gemian-reg06-observer
-    fi
-    exec "${SCRIPT_DIR}/buildbox" build-kernel
-    ;;
-  vm) exec "${SCRIPT_DIR}/dev-vm" build-kernel ;;
-esac
+"${SCRIPT_DIR}/buildbox" available || die "buildbox is unavailable; kernel build deferred"
+exec "${SCRIPT_DIR}/buildbox" build-kernel

@@ -53,7 +53,7 @@ def main() -> None:
         audit_path.write_text(json.dumps({"entries": [entry]}))
         checks.DEBT_SHA256 = hashlib.sha256(audit_path.read_bytes()).hexdigest()
         historical = root / entry["path"]
-        historical.parent.mkdir(parents=True)
+        historical.parent.mkdir(parents=True, exist_ok=True)
         historical.write_bytes(original)
         assert checks.metadata_debt(root, {entry["path"]}) == (1, 1)
         historical.write_bytes(original + b"\nchanged\n")

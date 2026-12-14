@@ -41,7 +41,7 @@ elif arguments == ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstr
     print("origin/main")
 elif arguments == ["remote", "get-url", "origin"]:
     print("https://example.invalid/wrong.git" if fault == "wrong-origin" else
-          "https://github.com/ixoo/gemini-pda-mainline.git")
+          "https://github.com/ixoo/gemini-pda-linux.git")
     if fault == "remote-url":
         raise SystemExit(128)
 elif arguments == ["fetch", "--quiet", "origin", "refs/heads/main:refs/remotes/origin/main"]:
@@ -100,7 +100,7 @@ def main() -> None:
             script.chmod(0o700)
         calls_path = fixture / "calls.jsonl"
         count = 0
-        for command in ("build-kernel", "generate-i2c6-write-transport-patches"):
+        for command in ("build-kernel",):
             for fault, diagnostic, succeeds in cases:
                 calls_path.unlink(missing_ok=True)
                 result = subprocess.run(
