@@ -1058,3 +1058,4 @@ v7.3.8/1045-soc-mediatek-mt6797-a72-switch-VPROC2-off-with-both-.patch
 v7.3.8/1046-Bluetooth-btmt6797-carry-voice-links-through-the-CON.patch
 v7.3.8/1047-Bluetooth-btmt6797-report-the-end-of-a-cancelled-inq.patch
 v7.3.8/1048-rtc-mt6397-count-the-MT6351-s-year-from-1968.patch
+v7.3.8/1049-soc-mediatek-mt6797-spm-sleep-optionally-let-the-sus.patch

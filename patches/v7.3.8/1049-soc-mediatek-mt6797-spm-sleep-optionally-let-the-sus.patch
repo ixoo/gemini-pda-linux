@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Wed, 16 Dec 2026 21:49:53 -0500
+Subject: [PATCH] soc: mediatek: mt6797-spm-sleep: optionally let the suspend
+ switch the NFC clock buffer off
+
+On the same Gemini, the vendor kernel suspend sets SPM_SW_FLAG bit 20
+(EN_NFC_CLOCK_BUF_CTRL) and its program reports the NFC clock-buffer
+off and on handlers (SPM_SW_DEBUG bits 10 and 11). This driver leaves
+the flag clear, so the program never switches that output of the
+26 MHz clock buffer off, and the vendor suspend draws about 10 mA less.
+
+Add sleep_nfc_ckbuf, off by default and read at each suspend. When set,
+the suspend program runs with flag bit 20 set, as the vendor sets it.
+---
+ drivers/soc/mediatek/mt6797-spm-sleep.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/soc/mediatek/mt6797-spm-sleep.c b/drivers/soc/mediatek/mt6797-spm-sleep.c
+index 4dafecf..6c973e0 100644
+--- a/drivers/soc/mediatek/mt6797-spm-sleep.c
++++ b/drivers/soc/mediatek/mt6797-spm-sleep.c
+@@ -686,6 +686,10 @@ static bool sleep_cpu_pdn;
+ module_param(sleep_cpu_pdn, bool, 0644);
+ MODULE_PARM_DESC(sleep_cpu_pdn, "Suspend: power CPU0 down through PSCI CPU_SUSPEND, as the vendor does");
+ 
++static bool sleep_nfc_ckbuf;
++module_param(sleep_nfc_ckbuf, bool, 0644);
++MODULE_PARM_DESC(sleep_nfc_ckbuf, "Suspend: let the program switch the NFC clock-buffer output off (flag 20), as the vendor does");
++
+ /* The PCM timer counts 32,768 Hz ticks in 32 bits: about 36 hours */
+ #define SPM_TIMER_MAX_S		(U32_MAX / 32768)
+ /* How long after its timer a suspend program may take to return */
+@@ -1836,6 +1840,8 @@ static int spm_enter(suspend_state_t state)
+ 		return -EBUSY;
+ 	s.sleep.cpu_pdn = READ_ONCE(sleep_cpu_pdn);
+ 	s.sleep.flags = s.sleep.cpu_pdn ? s.flags & ~BIT(0) : s.flags;
++	if (READ_ONCE(sleep_nfc_ckbuf))
++		s.sleep.flags |= BIT(20);
+ 	resleeps = 0;
+ 	left = battery_s;
+ 	for (;;) {
+-- 
+2.43.0
+
