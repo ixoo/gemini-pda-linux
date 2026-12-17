@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Thu, 17 Dec 2026 07:06:15 -0500
+Subject: [PATCH] soc: mediatek: mt6797-spm-sleep: optionally let the PMIC
+ follow SRCLKEN in a suspend
+
+Linux leaves MT6351 TOP_CON SRCLKEN_IN0_HW_MODE and SRCLKEN_IN1_HW_MODE
+clear, so the PMIC takes its clock requests from the software enable
+bits, which are set. It then never sees the suspend program drop
+SRCLKEN0: the 26 MHz oscillator stays on and the static sleep modes
+(pmic_modes) never apply, which fits their measured lack of effect. The
+vendor sets both bits at boot.
+
+Add a srclken_hw parameter, off by default, that sets both bits in
+.prepare and puts them back in .finish, so the suspended current can be
+compared with and without it on one boot.
+---
+ drivers/soc/mediatek/mt6797-spm-sleep.c | 31 +++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/drivers/soc/mediatek/mt6797-spm-sleep.c b/drivers/soc/mediatek/mt6797-spm-sleep.c
+index 6c973e0..e992d5b 100644
+--- a/drivers/soc/mediatek/mt6797-spm-sleep.c
++++ b/drivers/soc/mediatek/mt6797-spm-sleep.c
+@@ -652,6 +652,8 @@ static struct {
+ 	u32 pmic_saved[5];
+ 	bool modes_done;
+ 	u32 modes_saved[15];
++	bool srclken_done;
++	u32 srclken_saved;
+ 	struct spm_slot slots[PWRAP_DVFS_SLOTS];
+ 	u32 saved[ARRAY_SIZE(spm_saved_regs)];
+ 	u32 saved_vec[16];
+@@ -710,6 +712,20 @@ static bool pmic_modes;
+ module_param(pmic_modes, bool, 0644);
+ MODULE_PARM_DESC(pmic_modes, "Set the static PMIC sleep modes for each suspend");
+ 
++/*
++ * MT6351 TOP_CON SRCLKEN_IN0_HW_MODE and SRCLKEN_IN1_HW_MODE. Linux leaves
++ * both clear, so the PMIC takes its clock requests from the software enable
++ * bits, which are set, and never sees the suspend program drop SRCLKEN0: the
++ * 26 MHz oscillator stays on and the sleep modes above never apply. The
++ * vendor sets both at boot.
++ */
++#define MT6351_TOP_CON			0x0204
++#define TOP_CON_SRCLKEN_HW		(BIT(4) | BIT(5))
++
++static bool srclken_hw;
++module_param(srclken_hw, bool, 0644);
++MODULE_PARM_DESC(srclken_hw, "Suspend: let the PMIC follow the SRCLKEN0/1 pins, as the vendor does");
++
+ static bool gic_mask = true;
+ module_param(gic_mask, bool, 0644);
+ MODULE_PARM_DESC(gic_mask, "Disable every SPI but the SPM's at the GIC while CPU0 waits");
+@@ -974,6 +990,16 @@ static int spm_pmic_prepare(void)
+ 	s.pmic_done = true;
+ 	if (!ret && pmic_modes)
+ 		ret = spm_modes_set();
++	if (!ret && READ_ONCE(srclken_hw)) {
++		ret = regmap_read(s.pmic, MT6351_TOP_CON, &v);
++		if (!ret) {
++			s.srclken_saved = v;
++			s.srclken_done = true;
++			ret = regmap_update_bits(s.pmic, MT6351_TOP_CON,
++						 TOP_CON_SRCLKEN_HW,
++						 TOP_CON_SRCLKEN_HW);
++		}
++	}
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1008,6 +1034,11 @@ static void spm_pmic_finish(void)
+ {
+ 	int i;
+ 
++	if (s.srclken_done) {
++		regmap_update_bits(s.pmic, MT6351_TOP_CON, TOP_CON_SRCLKEN_HW,
++				   s.srclken_saved);
++		s.srclken_done = false;
++	}
+ 	spm_modes_restore();
+ 	if (!s.pmic_done)
+ 		return;
+-- 
+2.43.0
+
