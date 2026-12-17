@@ -8,6 +8,8 @@ The mainline Linux kernel for the Gemini PDA, a 2018 pocket computer with a keyb
 MT6797 chip: Linux 7.3.8, and the patches and settings that it needs on this device. There is no copy of
 Linux here. The build downloads it from kernel.org and checks it.
 
+**See it** at [pdalinux.com](https://pdalinux.com).
+
 **To use it, you don't need this repository.** The installer in
 [gemini-pda-arch](https://github.com/ixoo/gemini-pda-arch) brings a built kernel with its Arch Linux
 system. What works and what doesn't, the device facts and the safety rules are in
