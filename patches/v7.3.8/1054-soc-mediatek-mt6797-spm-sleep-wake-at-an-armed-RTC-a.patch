@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Thu, 17 Dec 2026 18:48:56 -0500
+Subject: [PATCH] soc: mediatek: mt6797-spm-sleep: wake at an armed RTC alarm
+
+An RTC alarm that falls in a suspend does not end the program's wait.
+The MT6351's EINT 176 is latched only once a PCM timer wake brings the
+clocks back: then r12 shows the timer and EINT together, so the timer
+re-sleep does not apply and the system wakes fully.
+
+In .prepare, after the alarm timers have set the RTC, read the earliest
+armed RTC timer and end the PCM period a second after it.
+---
+ drivers/soc/mediatek/mt6797-spm-sleep.c | 42 ++++++++++++++++++++++++-
+ 1 file changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/mediatek/mt6797-spm-sleep.c b/drivers/soc/mediatek/mt6797-spm-sleep.c
+index ec4c962..bbd209f 100644
+--- a/drivers/soc/mediatek/mt6797-spm-sleep.c
++++ b/drivers/soc/mediatek/mt6797-spm-sleep.c
+@@ -44,6 +44,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/psci.h>
+ #include <linux/regmap.h>
++#include <linux/rtc.h>
+ #include <linux/seq_file.h>
+ #include <linux/smp.h>
+ #include <linux/suspend.h>
+@@ -716,6 +717,8 @@ MODULE_PARM_DESC(sleep_ma, "Suspend current assumed for that estimate, in mA");
+ 
+ /* Seconds a suspend may sleep before it wakes fully, or 0: timer_sec periods */
+ static u64 battery_s;
++/* Seconds to the earliest armed RTC timer at .prepare, or 0 */
++static u64 alarm_s;
+ 
+ static bool pmic_modes;
+ module_param(pmic_modes, bool, 0644);
+@@ -1885,7 +1888,7 @@ static void sodi_obs_start(void)
+ 
+ static int spm_enter(suspend_state_t state)
+ {
+-	u64 left;
++	u64 left, alarm = alarm_s;
+ 
+ 	if (state != PM_SUSPEND_MEM)
+ 		return -EINVAL;
+@@ -1902,6 +1905,8 @@ static int spm_enter(suspend_state_t state)
+ 		u32 period = left ? min_t(u64, left, SPM_TIMER_MAX_S) : timer_sec;
+ 		int ret;
+ 
++		if (alarm)
++			period = min_t(u64, period, alarm);
+ 		s.sleep.ticks = period * 32768;
+ 		ret = spm_run(&s.sleep);
+ 		/*
+@@ -1919,6 +1924,7 @@ static int spm_enter(suspend_state_t state)
+ 			if (!left)
+ 				return 0;
+ 		}
++		alarm -= min_t(u64, alarm, period);
+ 		resleeps++;
+ 	}
+ }
+@@ -1959,6 +1965,37 @@ static int spm_valid(suspend_state_t state)
+ 	return state == PM_SUSPEND_MEM;
+ }
+ 
++/*
++ * An RTC alarm does not end the program's wait: the MT6351's EINT is only
++ * seen once a timer wake brings the clocks back, and that wake then wakes
++ * fully. So end the PCM period a second after the earliest armed RTC timer.
++ * From .prepare, once the alarm timers have set the RTC.
++ */
++static u64 spm_alarm_s(void)
++{
++	u64 secs = 0;
++#if IS_REACHABLE(CONFIG_RTC_CLASS)
++	struct rtc_device *rtc = rtc_class_open("rtc0");
++	struct timerqueue_node *next;
++	struct rtc_time tm;
++	s64 ns;
++
++	if (!rtc)
++		return 0;
++	if (!rtc_read_time(rtc, &tm)) {
++		rtc_lock(rtc);
++		next = timerqueue_getnext(&rtc->timerqueue);
++		if (next) {
++			ns = ktime_to_ns(ktime_sub(next->expires, rtc_tm_to_ktime(tm)));
++			secs = ns > 0 ? div_u64(ns + NSEC_PER_SEC - 1, NSEC_PER_SEC) + 1 : 1;
++		}
++		rtc_unlock(rtc);
++	}
++	rtc_class_close(rtc);
++#endif
++	return secs;
++}
++
+ static int spm_prepare(void)
+ {
+ 	int ret;
+@@ -1968,6 +2005,9 @@ static int spm_prepare(void)
+ 	/* cpufreq is suspended by now: CPU0 keeps this rate for the program */
+ 	dev_info(&s.pdev->dev, "suspend: CPU0 at %u kHz, cpu pdn %d\n",
+ 		 cpufreq_quick_get(0), READ_ONCE(sleep_cpu_pdn));
++	alarm_s = spm_alarm_s();
++	if (alarm_s)
++		dev_info(&s.pdev->dev, "suspend: RTC alarm in %llu s\n", alarm_s);
+ 	ret = spm_pmic_prepare();
+ 	if (ret) {
+ 		spm_pmic_finish();
+-- 
+2.43.0
+
