@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Thu, 17 Dec 2026 18:21:17 -0500
+Subject: [PATCH] soc: mediatek: mt6797-spm-sleep: log the PMIC EINT at a wake
+
+An RTC alarm that falls in a suspend never ends it: nothing from the
+MT6351 line, EINT 176, reaches the SPM wake inputs, even with the
+vendor wake sources. To tell whether the line was raised and the EINT
+controller latched it, log port 5 of the EINT status and mask registers
+(bit 16 is EINT 176) when the suspend program returns, before Linux
+handles any interrupt.
+---
+ drivers/soc/mediatek/mt6797-spm-sleep.c | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/soc/mediatek/mt6797-spm-sleep.c b/drivers/soc/mediatek/mt6797-spm-sleep.c
+index 430be08..ec4c962 100644
+--- a/drivers/soc/mediatek/mt6797-spm-sleep.c
++++ b/drivers/soc/mediatek/mt6797-spm-sleep.c
+@@ -240,6 +240,13 @@ static const u8 sodi_fw_sha256[SHA256_DIGEST_SIZE] = {
+ 
+ /* The AFE's memory interface enables (DL1 .. VUL_DATA2), all DRAM on mainline */
+ #define AFE_PHYS		0x11220000
++/*
++ * EINT 176, the MT6351 interrupt: port 5 bit 16 of the EINT controller's
++ * status (0x000) and mask (0x080) registers
++ */
++#define EINT_PHYS		0x1000b000
++#define EINT_PMIC_PORT		(4 * 5)
++#define EINT_MASK		0x080
+ #define AFE_DAC_CON0		0x010
+ #define AFE_MEMIF_ON		GENMASK(9, 1)
+ 
+@@ -585,6 +592,7 @@ struct spm_wake {
+ 	u32 r6;			/* resources still down at the wake (bit 31: DRAM) */
+ 	u32 src2_mask;		/* SPM_SRC2_MASK in the period */
+ 	u32 pasr;		/* SPM_PASR_DPD_0: DRAM-downs in the period (low half) */
++	u32 eint_sta, eint_mask;	/* EINT port 5 at the return (bit 16: the PMIC) */
+ 	u64 cnt_psci_back;	/* CPU0 back from the firmware */
+ 	u32 wfi_loops;
+ 	u32 obs_seq, obs_ticks, obs_gap_us;	/* the observer's view of the period */
+@@ -626,6 +634,7 @@ static struct {
+ 	void __iomem *topck;
+ 	void __iomem *cirq;
+ 	void __iomem *afe;
++	void __iomem *eint;
+ 	void __iomem *mmsys;
+ 	void __iomem *wdma[2];
+ 	void __iomem *m4u;
+@@ -1698,6 +1707,10 @@ static int spm_run(const struct spm_scen *sc)
+ 	s.wake.src2_mask = spm_rd(SPM_SRC2_MASK);
+ 	/* Before spm_restore(), which writes back the value saved at entry */
+ 	s.wake.pasr = spm_rd(SPM_PASR_DPD_0);
++	if (s.eint) {
++		s.wake.eint_sta = readl(s.eint + EINT_PMIC_PORT);
++		s.wake.eint_mask = readl(s.eint + EINT_MASK + EINT_PMIC_PORT);
++	}
+ 	s.wake.r0 = spm_rd(PCM_REG0_DATA);
+ 	s.wake.r7 = spm_rd(PCM_REG7_DATA);
+ 	s.wake.idle_sta = spm_rd(SUBSYS_IDLE_STA);
+@@ -1997,8 +2010,9 @@ static void spm_log_wake(const char *what)
+ 		 s.wake.timer_out, s.wake.r13, s.wake.idle_sta,
+ 		 s.wake.debug_flag, s.wake.event_reg, s.wake.isr,
+ 		 s.wake.assert_pc);
+-	dev_info(&s.pdev->dev, "%s: dummy1=%08x pasr_dpd_0=%08x r6=%08x src2_mask=%08x\n",
+-		 what, s.dummy1, s.wake.pasr, s.wake.r6, s.wake.src2_mask);
++	dev_info(&s.pdev->dev, "%s: dummy1=%08x pasr_dpd_0=%08x r6=%08x src2_mask=%08x eint5=%08x mask5=%08x\n",
++		 what, s.dummy1, s.wake.pasr, s.wake.r6, s.wake.src2_mask,
++		 s.wake.eint_sta, s.wake.eint_mask);
+ 	if (s.wake.returned && s.wake.cnt_psci_back)
+ 		dev_info(&s.pdev->dev, "%s: CPU0 back to the return flag %llu ns\n", what,
+ 			 mul_u64_u64_div_u64(s.wake.cnt_return - s.wake.cnt_psci_back,
+@@ -2955,6 +2969,8 @@ static void spm_unmap(void)
+ 		iounmap(s.cirq);
+ 	if (s.afe)
+ 		iounmap(s.afe);
++	if (s.eint)
++		iounmap(s.eint);
+ 	if (s.mmsys)
+ 		iounmap(s.mmsys);
+ 	if (s.wdma[0])
+@@ -3060,6 +3076,7 @@ static int __init spm_sleep_init(void)
+ 	s.sodi.cirq = true;
+ 	s.cirq = ioremap(CIRQ_PHYS, 0x400);
+ 	s.afe = ioremap(AFE_PHYS, 0x1000);
++	s.eint = ioremap(EINT_PHYS, 0x1000);
+ 	s.mmsys = ioremap(MMSYS_PHYS, 0x1000);
+ 	s.wdma[0] = ioremap(DISP_WDMA0_PHYS, 0x10);
+ 	s.wdma[1] = ioremap(DISP_WDMA1_PHYS, 0x10);
+-- 
+2.43.0
+
