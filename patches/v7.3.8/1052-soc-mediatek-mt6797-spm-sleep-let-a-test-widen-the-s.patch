@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Thu, 17 Dec 2026 18:03:46 -0500
+Subject: [PATCH] soc: mediatek: mt6797-spm-sleep: let a test widen the suspend
+ wake sources
+
+An armed RTC alarm never ends a suspend. The alarm fires in the MT6351
+on time and its interrupt is handled once the system wakes, but the
+PMIC line (EINT 176) never ends the SPM wait, while the keyboard's EINT
+does. The suspend lets only the PCM timer and EINT through, where the
+vendor's suspend also allows the secure EINT, SYS_CIRQ and others.
+
+Add a sleep_wake_src parameter, defaulting to the current two sources,
+so one boot can test which wake source carries the PMIC interrupt.
+---
+ drivers/soc/mediatek/mt6797-spm-sleep.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/drivers/soc/mediatek/mt6797-spm-sleep.c b/drivers/soc/mediatek/mt6797-spm-sleep.c
+index e992d5b..430be08 100644
+--- a/drivers/soc/mediatek/mt6797-spm-sleep.c
++++ b/drivers/soc/mediatek/mt6797-spm-sleep.c
+@@ -726,6 +726,15 @@ static bool srclken_hw;
+ module_param(srclken_hw, bool, 0644);
+ MODULE_PARM_DESC(srclken_hw, "Suspend: let the PMIC follow the SRCLKEN0/1 pins, as the vendor does");
+ 
++/*
++ * The suspend wake sources (R12 bits). The vendor lets many more through,
++ * among them the secure EINT (bit 17) and SYS_CIRQ (bit 22); an RTC alarm
++ * does not end our suspend, so let a test widen the set.
++ */
++static unsigned int sleep_wake_src = S1_WAKE_SRC;
++module_param(sleep_wake_src, uint, 0644);
++MODULE_PARM_DESC(sleep_wake_src, "Suspend wake sources (R12 bits); the PCM timer is always on");
++
+ static bool gic_mask = true;
+ module_param(gic_mask, bool, 0644);
+ MODULE_PARM_DESC(gic_mask, "Disable every SPI but the SPM's at the GIC while CPU0 waits");
+@@ -1871,6 +1880,7 @@ static int spm_enter(suspend_state_t state)
+ 		return -EBUSY;
+ 	s.sleep.cpu_pdn = READ_ONCE(sleep_cpu_pdn);
+ 	s.sleep.flags = s.sleep.cpu_pdn ? s.flags & ~BIT(0) : s.flags;
++	s.sleep.wake_src = READ_ONCE(sleep_wake_src) | SPM_R12_PCM_TIMER;
+ 	if (READ_ONCE(sleep_nfc_ckbuf))
+ 		s.sleep.flags |= BIT(20);
+ 	resleeps = 0;
+-- 
+2.43.0
+

@@ -1061,3 +1061,4 @@ v7.3.8/1048-rtc-mt6397-count-the-MT6351-s-year-from-1968.patch
 v7.3.8/1049-soc-mediatek-mt6797-spm-sleep-optionally-let-the-sus.patch
 v7.3.8/1050-soc-mediatek-add-a-read-only-MT6351-register-reader.patch
 v7.3.8/1051-soc-mediatek-mt6797-spm-sleep-optionally-let-the-PMI.patch
+v7.3.8/1052-soc-mediatek-mt6797-spm-sleep-let-a-test-widen-the-s.patch
