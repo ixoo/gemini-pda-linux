@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Thu, 17 Dec 2026 06:58:26 -0500
+Subject: [PATCH] soc: mediatek: add a read-only MT6351 register reader
+
+Reading the MT6351 sleep-control and clock power-down registers is
+needed to compare this system's suspend state with the vendor's, and the
+release kernel has no debugfs or /dev/mem.
+
+Add a module that reads the PMIC registers given in its regs parameter
+through the PMIC wrapper's regmap and prints each value. It writes
+nothing and fails its own load once done, so nothing stays resident.
+---
+ drivers/soc/mediatek/Kconfig       | 11 +++++++
+ drivers/soc/mediatek/Makefile      |  1 +
+ drivers/soc/mediatek/mt6351-peek.c | 51 ++++++++++++++++++++++++++++++
+ 3 files changed, 63 insertions(+)
+ create mode 100644 drivers/soc/mediatek/mt6351-peek.c
+
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index 1b47aba..428eed6 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -1021,4 +1021,15 @@ config MT6797_GATE_UNUSED
+ 
+ 	  If unsure, say N.
+ 
++config MT6351_PEEK
++	tristate "Read-only MT6351 register reader"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on MTK_PMIC_WRAP
++	help
++	  Local Gemini PDA diagnostic. Reads the MT6351 registers named in
++	  its regs parameter at load, prints them and fails the load on
++	  purpose, so it writes nothing and stays out of memory.
++
++	  If unsure, say N.
++
+ endmenu
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index ae159cb..4017ae3 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -92,3 +92,4 @@ obj-$(CONFIG_MT6797_SPM_SLEEP) += mt6797-spm-sleep.o
+ obj-$(CONFIG_MTK_MT6797_VDEC_PROBE) += mt6797-vdec-probe.o
+ obj-$(CONFIG_MTK_MT6797_VDEC_REPLAY) += mt6797-vdec-replay.o
+ obj-$(CONFIG_MT6797_GATE_UNUSED) += mt6797-gate-unused.o
++obj-$(CONFIG_MT6351_PEEK) += mt6351-peek.o
+diff --git a/drivers/soc/mediatek/mt6351-peek.c b/drivers/soc/mediatek/mt6351-peek.c
+new file mode 100644
+index 0000000..f7ee3af
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6351-peek.c
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Read-only MT6351 register reader for the Gemini PDA. At load it reads the
++ * PMIC registers given in the "regs" parameter through the PMIC wrapper's
++ * regmap and prints each one; it writes nothing. Loading fails on purpose
++ * once the values are printed, so nothing stays resident.
++ */
++
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++
++static unsigned short regs[256];
++static int nregs;
++module_param_array(regs, ushort, &nregs, 0444);
++MODULE_PARM_DESC(regs, "MT6351 register addresses to read");
++
++static int __init mt6351_peek_init(void)
++{
++	struct platform_device *pdev;
++	struct device_node *np;
++	struct regmap *map;
++	unsigned int v;
++	int i, ret;
++
++	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6797-pwrap");
++	pdev = np ? of_find_device_by_node(np) : NULL;
++	of_node_put(np);
++	if (!pdev)
++		return -ENODEV;
++	map = dev_get_regmap(&pdev->dev, NULL);
++	if (!map) {
++		put_device(&pdev->dev);
++		return -ENODEV;
++	}
++	for (i = 0; i < nregs; i++) {
++		ret = regmap_read(map, regs[i], &v);
++		if (ret)
++			pr_info("mt6351-peek: %04x error %d\n", regs[i], ret);
++		else
++			pr_info("mt6351-peek: %04x %04x\n", regs[i], v);
++	}
++	put_device(&pdev->dev);
++	return -EAGAIN;
++}
++module_init(mt6351_peek_init);
++
++MODULE_DESCRIPTION("Read-only MT6351 register reader");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+

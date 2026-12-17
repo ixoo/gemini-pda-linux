@@ -13,3 +13,6 @@ CONFIG_CPU_IDLE_GOV_MENU=y
 # CONFIG_CPU_IDLE_GOV_LADDER is not set
 # CONFIG_CPU_IDLE_GOV_TEO is not set
 # CONFIG_ARM_PSCI_CPUIDLE is not set
+# Reads the MT6351 registers named at load and prints them, writing
+# nothing (the deep-suspend record, the 10 mA against Gemian).
+CONFIG_MT6351_PEEK=m
