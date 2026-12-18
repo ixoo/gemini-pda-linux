@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Fri, 18 Dec 2026 17:59:16 -0500
+Subject: [PATCH] power: supply: mt6351-fuel-gauge: end a rest at a load late
+ in a window
+
+Unplugging the charger after a rest at the charge limit dropped the
+capacity from 85 to 74 % at once, for a cell that had lost nothing: its
+idle voltage still read about 85 %.
+
+The rest check compares a reading with the last window's closing voltage.
+A window that closes just after the cable is pulled averages under a
+second of load over 5 s or more of idle, so its current still counts as
+idle and the rest goes on. Its closing voltage already carries the load,
+so the check passes and the loaded voltage is taken as the OCV.
+
+Also compare the closing voltages of two windows, and end the rest when
+they differ by as much as the reading may not.
+---
+ drivers/power/supply/mt6351-fuel-gauge.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/power/supply/mt6351-fuel-gauge.c b/drivers/power/supply/mt6351-fuel-gauge.c
+index 6d32749..5f8715d 100644
+--- a/drivers/power/supply/mt6351-fuel-gauge.c
++++ b/drivers/power/supply/mt6351-fuel-gauge.c
+@@ -416,6 +416,17 @@ static bool mt6351_fg_window(struct mt6351_fg *fg, s64 car, int reg_ua)
+ 			dev_dbg(fg->dev, "step resistance: %lld uOhm\n",
+ 				div_s64((s64)(uv - fg->win_prev_uv) * 1000000,
+ 					fg->win_ua - fg->win_prev_ua));
++		/*
++		 * A load that starts late in a window hardly moves its average
++		 * current, but this voltage carries it: the rest is over.
++		 */
++		if (fg->resting && fg->win_prev_valid &&
++		    abs(uv - fg->win_prev_uv) > MT6351_FG_REST_DV_UV) {
++			dev_dbg(fg->dev, "rest ended: window closed at %d uV after %d uV\n",
++				uv, fg->win_prev_uv);
++			fg->resting = false;
++			fg->full_rest = false;
++		}
+ 		fg->win_prev_ua = fg->win_ua;
+ 		fg->win_prev_uv = uv;
+ 		fg->win_prev_valid = true;
+-- 
+2.43.0
+
