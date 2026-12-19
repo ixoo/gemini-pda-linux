@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Fri, 18 Dec 2026 23:39:03 -0500
+Subject: [PATCH] soc: mediatek: mt6797-spm-sleep: refuse SODI while the GPU is
+ powered
+
+With the screen dark and CPU0 alone, GPU jobs timed out now and then
+("gpu sched timeout", status=0x8), once followed by a GPU reset that
+failed. A job of 27 ms, repeated for a minute with CPU0 idle behind it,
+took 85 to 104 ms on average and up to 506 ms with the SODI idle state
+on, and at most 42 ms with it off. Panfrost's limit is 500 ms.
+
+SODI's SPM_SRC2_MASK honours the GPU's request, as the vendor's does, but
+that does not keep a running job going: it stalls until the wake.
+
+Refuse SODI while the MFG domain is on. The GPU powers off 50 ms after
+its last job, and with CPU0 the only CPU and interrupts off, nothing can
+power it back on between the check and the entry. Refusals count under a
+new reason.
+---
+ drivers/soc/mediatek/mt6797-spm-sleep.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/mediatek/mt6797-spm-sleep.c b/drivers/soc/mediatek/mt6797-spm-sleep.c
+index bbd209f..e9ccec0 100644
+--- a/drivers/soc/mediatek/mt6797-spm-sleep.c
++++ b/drivers/soc/mediatek/mt6797-spm-sleep.c
+@@ -2102,7 +2102,7 @@ static struct i2c_adapter *spm_i2c6(void)
+ enum sodi_no {
+ 	SODI_GO, NO_AP_DMA, NO_USB, NO_MSDC, NO_AUDIO,
+ 	NO_BROKEN, NO_CPUS, NO_LIT, NO_SUSPEND, NO_SHORT, NO_I2C, NO_SPM,
+-	NO_PENDING, NO_BACKOFF, NO_INFRA, NO_COUNT
++	NO_PENDING, NO_BACKOFF, NO_INFRA, NO_GPU, NO_COUNT
+ };
+ 
+ static const char * const sodi_no_name[NO_COUNT] = {
+@@ -2114,6 +2114,7 @@ static const char * const sodi_no_name[NO_COUNT] = {
+ 	[NO_PENDING] = "interrupt pending",
+ 	[NO_BACKOFF] = "short periods back-off",
+ 	[NO_INFRA] = "an infra clock",
++	[NO_GPU] = "GPU powered",
+ };
+ 
+ /*
+@@ -2143,6 +2144,13 @@ static enum sodi_no sodi_busy(void)
+ 	    (~readl(s.infra + INFRA_CG1_STA) & INFRA_SODI_CG1) ||
+ 	    (~readl(s.infra + INFRA_CG2_STA) & INFRA_SODI_CG2))
+ 		return NO_INFRA;
++	/*
++	 * SPM_SRC2_MASK honours the GPU's request, but SODI still stalls a
++	 * running job until the wake. The GPU powers off when idle, and only
++	 * CPU0 can power it back on.
++	 */
++	if ((spm_rd(SPM_PWR_STATUS) | spm_rd(SPM_PWR_STATUS_2ND)) & PWR_MFG)
++		return NO_GPU;
+ 	return SODI_GO;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
