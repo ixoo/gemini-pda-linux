@@ -1053,3 +1053,4 @@ v7.3.8/1053-soc-mediatek-mt6797-spm-sleep-log-the-PMIC-EINT-at-a.patch
 v7.3.8/1054-soc-mediatek-mt6797-spm-sleep-wake-at-an-armed-RTC-a.patch
 v7.3.8/1055-power-supply-mt6351-fuel-gauge-end-a-rest-at-a-load.patch
 v7.3.8/1056-soc-mediatek-mt6797-spm-sleep-refuse-SODI-while-the-.patch
+v7.3.8/1057-wifi-mt6797-keep-the-WLAN-awake-between-replies.patch

@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Sat, 19 Dec 2026 12:40:00 -0500
+Subject: [PATCH] wifi: mt6797: keep the WLAN awake between replies
+
+Since the interrupt paces the join worker (0878), an exchange with pauses in
+it was slow: a ping to the access point once a second took 217 to 469 ms on
+average, with power save on or off, at a DTIM period of 1 as well as 3, and
+with the replies arriving in step with the beacons. Receive served by polling
+took 21 ms on the same link. The interrupt does come, only late: the firmware
+seems to doze once the host leaves the HIF alone, and to hold frames both ways
+until it wakes by itself.
+
+Run a pass every 20 ms until the link has been quiet for a second, as before
+0878. The same pings then take 29 to 52 ms. A window of 40 to 400 ms did not
+help, since the next request then found the firmware dozing again. A quiet
+link keeps the 1 s interval.
+---
+ drivers/net/wireless/mediatek/mt6797/join.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/join.c b/drivers/net/wireless/mediatek/mt6797/join.c
+index cabcd8f..164144d 100644
+--- a/drivers/net/wireless/mediatek/mt6797/join.c
++++ b/drivers/net/wireless/mediatek/mt6797/join.c
+@@ -3047,11 +3047,13 @@ submitted:
+ 		 * after progress only a short spin follows: work still owed waits
+ 		 * for the interrupt or 20 ms after a few passes, which keeps
+ 		 * transmit near its polled rate (it lost 22 % without the spin).
+-		 * Otherwise only a frame held for reordering needs 20 ms.
++		 * Until the link is quiet a pass still runs every 20 ms: left
++		 * alone, the firmware dozes and holds frames both ways until a
++		 * beacon, about 300 ms, whatever the power-save profile.
+ 		 */
+ 		if (!pump_progress && !(pending &&
+ 		    mac->join_pump_zero_runs <= MT6797_JOIN_PUMP_IRQ_SPIN))
+-			delay_ms = pending || mt6797_mac_join_reorder_held(mac) ?
++			delay_ms = pending || !mt6797_mac_join_quiet(mac) ?
+ 				   MT6797_JOIN_PUMP_IDLE_MS : MT6797_JOIN_PUMP_IRQ_QUIET_MS;
+ 	} else if (delay_ms == MT6797_JOIN_PUMP_IDLE_MS && !pending &&
+ 		   mt6797_mac_join_quiet(mac)) {
+-- 
+2.43.0
+
