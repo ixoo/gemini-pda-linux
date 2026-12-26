@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Sat, 26 Dec 2026 13:50:00 -0500
+Subject: [PATCH] Bluetooth: btmt6797: take the address from the unit's record
+
+The controller answers Read BD_ADDR with 00:00:46:02:79:01, a placeholder
+that every unit shares, so two Geminis in range collide. The factory wrote
+each unit's own address in its NVRAM record, BT_Addr, on the nvdata
+partition: 64 bytes with the address first, in the order it is written,
+then a 0xaa marker and a check byte, the same envelope as the Wi-Fi record.
+
+At each setup, load that record as mediatek/mt6797/BT_Addr.storage and send
+its address with the vendor command. A missing record, a bad check or an
+address that is zero, a group address or one of the two placeholders leaves
+the controller's own. An address set from user space still wins, since the
+core sends it after setup.
+---
+ drivers/bluetooth/btmt6797.c | 80 +++++++++++++++++++++++++++++++-----
+ 1 file changed, 69 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/bluetooth/btmt6797.c b/drivers/bluetooth/btmt6797.c
+index 3943b71..f7d08df 100644
+--- a/drivers/bluetooth/btmt6797.c
++++ b/drivers/bluetooth/btmt6797.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/firmware.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/kfifo.h>
+@@ -41,6 +42,9 @@
+ #define BTMT6797_OP_SET_RADIO	0xfc79
+ #define BTMT6797_OP_SET_TX_OFFSET 0xfc93
+ 
++#define BTMT6797_RECORD		"mediatek/mt6797/BT_Addr.storage"
++#define BTMT6797_RECORD_SIZE	64
++
+ /* The parameters Gemian's in-kernel driver sends on this chip. */
+ static const u8 btmt6797_radio[] = { 0x06, 0x80, 0x00, 0x06, 0x03, 0x06 };
+ static const u8 btmt6797_tx_offset[] = { 0xff, 0xff, 0xff };
+@@ -459,24 +463,78 @@ static int btmt6797_vendor(struct hci_dev *hdev, u16 opcode, const void *data, u
+ 	return 0;
+ }
+ 
+-/* Every open: the function-on before it returned the controller to its defaults. */
+-static int btmt6797_setup(struct hci_dev *hdev)
++static int btmt6797_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
+ {
+-	int ret;
++	return btmt6797_vendor(hdev, BTMT6797_OP_SET_BDADDR, bdaddr, sizeof(*bdaddr));
++}
+ 
+-	if (!gemian_radio)
+-		return 0;
+-	ret = btmt6797_vendor(hdev, BTMT6797_OP_SET_RADIO, btmt6797_radio,
+-			      sizeof(btmt6797_radio));
++/*
++ * The controller only knows a placeholder that every unit shares. The address the
++ * factory gave this unit is in its NVRAM record, which the system copies from the
++ * nvdata partition: 64 bytes with the address first, in the order it is written, then
++ * a 0xaa marker and a check byte that adds the even bytes and XORs the odd ones.
++ */
++static int btmt6797_record_bdaddr(struct hci_dev *hdev, bdaddr_t *bdaddr)
++{
++	static const bdaddr_t placeholders[] = {
++		{{ 0x01, 0x79, 0x02, 0x46, 0x00, 0x00 }},
++		{{ 0x01, 0x20, 0x66, 0x46, 0x00, 0x00 }},
++	};
++	const struct firmware *fw;
++	unsigned int i;
++	u8 check = 0;
++	int ret = -EINVAL;
++
++	if (firmware_request_nowarn(&fw, BTMT6797_RECORD, hdev->dev.parent))
++		return -ENOENT;
++	if (fw->size == BTMT6797_RECORD_SIZE + 2 && fw->data[BTMT6797_RECORD_SIZE] == 0xaa) {
++		for (i = 0; i < BTMT6797_RECORD_SIZE; i++)
++			check = i % 2 ? check ^ fw->data[i] : check + fw->data[i];
++		if (check == fw->data[BTMT6797_RECORD_SIZE + 1]) {
++			for (i = 0; i < sizeof(*bdaddr); i++)
++				bdaddr->b[i] = fw->data[sizeof(*bdaddr) - 1 - i];
++			ret = 0;
++		}
++	}
++	release_firmware(fw);
+ 	if (ret)
+ 		return ret;
+-	return btmt6797_vendor(hdev, BTMT6797_OP_SET_TX_OFFSET, btmt6797_tx_offset,
+-			       sizeof(btmt6797_tx_offset));
++	/* The first octet's lowest bit marks a group address. */
++	if (!bacmp(bdaddr, BDADDR_ANY) || bdaddr->b[5] & 1)
++		return -EINVAL;
++	for (i = 0; i < ARRAY_SIZE(placeholders); i++)
++		if (!bacmp(bdaddr, &placeholders[i]))
++			return -EINVAL;
++	return 0;
+ }
+ 
+-static int btmt6797_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
++/*
++ * Every open: the function-on before it returned the controller to its defaults. An
++ * address set from user space is sent after this one.
++ */
++static int btmt6797_setup(struct hci_dev *hdev)
+ {
+-	return btmt6797_vendor(hdev, BTMT6797_OP_SET_BDADDR, bdaddr, sizeof(*bdaddr));
++	bdaddr_t bdaddr;
++	int ret;
++
++	if (gemian_radio) {
++		ret = btmt6797_vendor(hdev, BTMT6797_OP_SET_RADIO, btmt6797_radio,
++				      sizeof(btmt6797_radio));
++		if (ret)
++			return ret;
++		ret = btmt6797_vendor(hdev, BTMT6797_OP_SET_TX_OFFSET, btmt6797_tx_offset,
++				      sizeof(btmt6797_tx_offset));
++		if (ret)
++			return ret;
++	}
++
++	/* Without a usable record, the controller keeps its placeholder. */
++	ret = btmt6797_record_bdaddr(hdev, &bdaddr);
++	if (ret == -EINVAL)
++		bt_dev_warn(hdev, "%s is not a valid address record", BTMT6797_RECORD);
++	if (!ret)
++		btmt6797_set_bdaddr(hdev, &bdaddr);
++	return 0;
+ }
+ 
+ static int btmt6797_probe(struct platform_device *pdev)
