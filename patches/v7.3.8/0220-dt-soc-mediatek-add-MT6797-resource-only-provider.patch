@@ -41,7 +41,7 @@ index 0000000..97d17d5
 +title: MediaTek MT6797 DVFSP resource-only owner
 +
 +maintainers:
-+  - Gemini Mainline Experiment <gemini-mainline@example.invalid>
++  - Julien Etienne <julien.etienne@gmail.com>
 +
 +description: |
 +  This optional node binds only the resource-lifetime owner for a future

@@ -36,7 +36,7 @@ index e6ea440..0000000
 -title: MediaTek MT6797 DVFSP firmware handoff observer
 -
 -maintainers:
--  - Gemini Mainline Experiment <gemini-mainline@example.invalid>
+-  - Julien Etienne <julien.etienne@gmail.com>
 -
 -description: |
 -  This diagnostic-only device observes whether retained MT6797 CPU DVFS
@@ -90,7 +90,7 @@ index 0000000..c616107
 +title: MediaTek MT6797 stopped DVFSP firmware handoff
 +
 +maintainers:
-+  - Gemini Mainline Experiment <gemini-mainline@example.invalid>
++  - Julien Etienne <julien.etienne@gmail.com>
 +
 +description: |
 +  This device receives a one-way handoff from a stopped MT6797 CPU-DVFS

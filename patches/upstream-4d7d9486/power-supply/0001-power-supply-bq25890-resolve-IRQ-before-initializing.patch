@@ -1,5 +1,5 @@
 From 3fa0d02354ae232455cb2725f9b947e9e8410948 Mon Sep 17 00:00:00 2001
-From: Gemini PDA contributors <gemini-pda@invalid>
+From: Julien Etienne <julien.etienne@gmail.com>
 Date: Sat, 12 Sep 2026 17:04:14 -0400
 Subject: [PATCH] power: supply: bq25890: resolve IRQ before initializing the
  charger

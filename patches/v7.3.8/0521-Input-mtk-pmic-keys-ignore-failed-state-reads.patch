@@ -8,7 +8,7 @@ handler still reports a key transition based on it. Return without an
 input event when the read fails, and rate-limit the error report. The
 parent PMIC handler owns acknowledgment; do not retry the transaction.
 
-Unsigned experiment draft; archive identity is non-certifying.
+Unsigned draft: not yet reviewed or signed off by its author.
 
 Signed-off-by: Julien Etienne <julien.etienne@gmail.com>
 ---

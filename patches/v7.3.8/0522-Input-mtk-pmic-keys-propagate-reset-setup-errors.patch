@@ -8,7 +8,7 @@ reset policy failed. Return the register update error from setup and
 check it before registering the input device. Managed resources still
 unwind on probe failure. Preserve the existing register masks and defaults.
 
-Unsigned experiment draft; archive identity is non-certifying.
+Unsigned draft: not yet reviewed or signed off by its author.
 
 Signed-off-by: Julien Etienne <julien.etienne@gmail.com>
 ---

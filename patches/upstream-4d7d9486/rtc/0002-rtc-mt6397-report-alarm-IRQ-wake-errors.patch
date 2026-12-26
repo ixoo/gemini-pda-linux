@@ -1,5 +1,5 @@
 From 771575d18e12b6417031666049ec3754eeac3d80 Mon Sep 17 00:00:00 2001
-From: Gemini PDA contributors <gemini-pda@invalid>
+From: Julien Etienne <julien.etienne@gmail.com>
 Date: Sat, 12 Sep 2026 17:53:52 -0400
 Subject: [PATCH] rtc: mt6397: report alarm IRQ wake errors
 

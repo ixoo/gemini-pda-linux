@@ -1,5 +1,5 @@
 From 0d3d11f9304085d44124a750ab613663abb2ed53 Mon Sep 17 00:00:00 2001
-From: Gemini Mainline Experiment <gemini-mainline@example.invalid>
+From: Julien Etienne <julien.etienne@gmail.com>
 Date: Sat, 5 Sep 2026 03:02:00 +0000
 Subject: [PATCH 3/6] dt-bindings: reset: mediatek: add MT6797 infracfg reset
  IDs

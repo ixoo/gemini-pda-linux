@@ -1,5 +1,5 @@
 From 48cabcbac75066c604f1ae19640473baf40b590d Mon Sep 17 00:00:00 2001
-From: Gemini Mainline Experiment <gemini-mainline@example.invalid>
+From: Julien Etienne <julien.etienne@gmail.com>
 Date: Sat, 5 Sep 2026 03:03:00 +0000
 Subject: [PATCH 4/6] clk: mediatek: add MT6797 infracfg SET/CLEAR resets
 

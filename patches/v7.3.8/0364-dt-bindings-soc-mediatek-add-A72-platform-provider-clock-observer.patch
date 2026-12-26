@@ -27,7 +27,7 @@ index 0000000..b97b89a
 +title: MediaTek MT6797 Cortex-A72 platform, provider, and clock observer
 +
 +maintainers:
-+  - Gemini Mainline Experiment <gemini-mainline@example.invalid>
++  - Julien Etienne <julien.etienne@gmail.com>
 +
 +description: |
 +  Candidate-only observer for one stable platform snapshot, one stable

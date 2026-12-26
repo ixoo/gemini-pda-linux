@@ -77,7 +77,7 @@ index 0000000..4e9dcf8
 +title: MediaTek MT6797 Cortex-A72 cluster power coordination
 +
 +maintainers:
-+  - Gemini Mainline Experiment <gemini-mainline@example.invalid>
++  - Julien Etienne <julien.etienne@gmail.com>
 +
 +description: |
 +  The MT6797 Cortex-A72 cluster requires coordination between the external

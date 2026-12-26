@@ -1,5 +1,5 @@
 From 9564d030d8c214ae26aa481440c49bf0171c3980 Mon Sep 17 00:00:00 2001
-From: Gemini Mainline Experiment <gemini-mainline@example.invalid>
+From: Julien Etienne <julien.etienne@gmail.com>
 Date: Tue, 8 Sep 2026 17:14:28 -0400
 Subject: [PATCH] rtc: mt6397: preserve interrupt enables when handling an
  alarm
@@ -13,7 +13,7 @@ Clear only RTC_IRQ_EN_AL with a masked update of IRQ_EN under the existing
 mutex. Keep the write trigger after a successful update and preserve the
 existing alarm notification and IRQ return behavior.
 
-Unsigned experiment draft; archive identity is non-certifying.
+Unsigned draft: not yet reviewed or signed off by its author.
 ---
  drivers/rtc/rtc-mt6397.c | 7 +++----
  1 file changed, 3 insertions(+), 4 deletions(-)

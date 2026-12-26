@@ -1,5 +1,5 @@
 From 91d4630b922a48fde24a9cd6a5f50110d2858fde Mon Sep 17 00:00:00 2001
-From: Gemini Mainline Experiment <gemini-mainline@example.invalid>
+From: Julien Etienne <julien.etienne@gmail.com>
 Date: Sat, 5 Sep 2026 03:01:00 +0000
 Subject: [PATCH 2/6] clk: mediatek: test reset translation bounds
 

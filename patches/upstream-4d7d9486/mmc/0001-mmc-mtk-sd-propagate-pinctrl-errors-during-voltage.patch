@@ -1,5 +1,5 @@
 From b5b0bbffe5a347f0b8df339757f592fb652067db Mon Sep 17 00:00:00 2001
-From: Gemini Mainline Experiment <gemini-mainline@example.invalid>
+From: Julien Etienne <julien.etienne@gmail.com>
 Date: Wed, 9 Sep 2026 02:26:07 -0400
 Subject: [PATCH] mmc: mtk-sd: propagate pinctrl errors during voltage
  switching
@@ -14,7 +14,7 @@ the MMC core handle the failed transition through its existing error path.
 Preserve the regulator-error and missing-supply behavior. This does not
 add a driver-local regulator rollback or alter the order of operations.
 
-Unsigned experiment draft; archive identity is non-certifying.
+Unsigned draft: not yet reviewed or signed off by its author.
 ---
  drivers/mmc/host/mtk-sd.c | 5 ++---
  1 file changed, 2 insertions(+), 3 deletions(-)

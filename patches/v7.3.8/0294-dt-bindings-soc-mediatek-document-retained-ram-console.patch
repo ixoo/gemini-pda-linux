@@ -28,7 +28,7 @@ index 0000000..bf7e399
 +title: MediaTek MT6797 retained ram-console reader
 +
 +maintainers:
-+  - Gemini Mainline Experiment <gemini-mainline@example.invalid>
++  - Julien Etienne <julien.etienne@gmail.com>
 +
 +description: |
 +  The retained MediaTek preloader and LK ram-console occupies a reserved DRAM

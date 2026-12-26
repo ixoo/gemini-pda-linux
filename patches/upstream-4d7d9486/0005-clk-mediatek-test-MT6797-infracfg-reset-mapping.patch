@@ -1,5 +1,5 @@
 From f4496a0032ff683620a71f1046cd9b1250e5f993 Mon Sep 17 00:00:00 2001
-From: Gemini Mainline Experiment <gemini-mainline@example.invalid>
+From: Julien Etienne <julien.etienne@gmail.com>
 Date: Sat, 5 Sep 2026 03:04:00 +0000
 Subject: [PATCH 5/6] clk: mediatek: test MT6797 infracfg reset mapping
 
