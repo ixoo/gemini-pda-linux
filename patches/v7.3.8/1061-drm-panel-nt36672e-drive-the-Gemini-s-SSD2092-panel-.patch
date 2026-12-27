@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Sun, 27 Dec 2026 11:07:19 -0500
+Subject: [PATCH] drm/panel: nt36672e: drive the Gemini's SSD2092 panel too
+
+The loader names the panel it found in the atag,videolfb property of /chosen,
+as aeon_nt36672_fhd_dsi_vdo_x600_xinli or aeon_ssd2092_fhd_dsi_solomon. With
+the second one, use a mode of its own, so that one kernel runs on both: the
+vendor's sync-pulse video, 4/20/26 pixels and 1/43/76 lines of sync, back and
+front porch, and 1004 Mbit/s per lane. Without the property, or with any other
+name, the panel is the NT36672 as before.
+
+There is no init table for the SSD2092, so it can only continue from the
+state that the loader leaves, as the NT36672 does by default. The bsg100
+project saw stripes with other timings and a right picture with these.
+
+Both panels ran in the emulated Gemini only: with each name the DSI host gets
+that panel's values, and the NT36672's are the ones of the released kernel.
+No SSD2092 panel has run this yet, and its touch controller, a Solomon at
+0x53, has no driver.
+---
+ .../gpu/drm/panel/panel-novatek-nt36672e.c    | 60 +++++++++++++++++++
+ 1 file changed, 60 insertions(+)
+
+diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36672e.c b/drivers/gpu/drm/panel/panel-novatek-nt36672e.c
+index f6db352..172d77e 100644
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36672e.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36672e.c
+@@ -946,6 +946,60 @@ static const struct panel_desc gemini_panel_desc = {
+ 	.display_on_delay_ms = 10,
+ };
+ 
++/*
++ * The second Gemini panel, a Solomon SSD2092. The vendor kernel's parameters for it:
++ * sync-pulse video, sync/back/front 4/20/26 pixels and 1/43/76 lines, 1004 Mbit/s per
++ * lane. It has no init table here, so it can only continue from the loader's state.
++ */
++static const struct drm_display_mode gemini_ssd2092_mode = {
++	.name = "1080x2160",
++	.clock = 167333,
++	.hdisplay = 1080,
++	.hsync_start = 1106,
++	.hsync_end = 1110,
++	.htotal = 1130,
++	.vdisplay = 2160,
++	.vsync_start = 2236,
++	.vsync_end = 2237,
++	.vtotal = 2280,
++	.flags = 0,
++};
++
++static const struct panel_desc gemini_ssd2092_desc = {
++	.supply_names = gemini_regulator_names,
++	.num_supplies = ARRAY_SIZE(gemini_regulator_names),
++	.display_mode = &gemini_ssd2092_mode,
++	.width_mm = 68,
++	.height_mm = 136,
++	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
++			MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS,
++	.format = MIPI_DSI_FMT_RGB888,
++	.lanes = 4,
++	.panel_name = "Gemini SSD2092 1080x2160 panel",
++	.can_adopt = true,
++	.display_off_delay_ms = 50,
++	.sleep_in_delay_ms = 120,
++	.exit_sleep_delay_ms = 120,
++	.display_on_delay_ms = 50,
++};
++
++/* The loader names the panel it found at the end of a binary property in /chosen. */
++static bool gemini_loader_found_ssd2092(void)
++{
++	static const char name[] = "ssd2092";
++	const size_t n = sizeof(name) - 1;
++	const u8 *prop;
++	int len, i;
++
++	prop = of_get_property(of_chosen, "atag,videolfb", &len);
++	if (!prop)
++		return false;
++	for (i = 0; i + n <= len; i++)
++		if (!memcmp(prop + i, name, n))
++			return true;
++	return false;
++}
++
+ static int nt36672e_panel_get_modes(struct drm_panel *panel, struct drm_connector *connector)
+ {
+ 	struct nt36672e_panel *ctx = to_nt36672e_panel(panel);
+@@ -1005,11 +1059,17 @@ static int nt36672e_panel_probe(struct mipi_dsi_device *dsi)
+ 		return -ENODEV;
+ 	}
+ 
++	if (ctx->desc == &gemini_panel_desc && gemini_loader_found_ssd2092())
++		ctx->desc = &gemini_ssd2092_desc;
++	dev_info(dev, "%s\n", ctx->desc->panel_name);
++
+ 	if (!ctx->desc->supply_names ||
+ 	    ctx->desc->num_supplies > ARRAY_SIZE(ctx->supplies))
+ 		return -EINVAL;
+ 
+ 	ctx->adopted = adopt && ctx->desc->can_adopt;
++	if (!ctx->adopted && !ctx->desc->init_sequence)
++		return dev_err_probe(dev, -EINVAL, "no init table for this panel\n");
+ 	if (!ctx->adopted) {
+ 		for (i = 0; i < ctx->desc->num_supplies; i++) {
+ 			ctx->supplies[i].supply = ctx->desc->supply_names[i];
