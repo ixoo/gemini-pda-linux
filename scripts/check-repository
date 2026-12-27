@@ -172,9 +172,10 @@ def metadata_debt(root: Path, paths: set[str]) -> tuple[int, int]:
 
 def orphan_patches(root: Path, paths: set[str]) -> int:
     listed = set()
-    # patches/series-v7.1.3 is the canonical order before the 7.3.8 rebase,
-    # kept so the experiments' links to those patches stay valid.
-    for name in ("series", "series-v7.1.3"):
+    # patches/series-v7.1.3 and patches/series-v7.3.8 are the canonical orders
+    # before the 7.3.8 and 7.3.11 rebases, kept so the experiments' links to
+    # those patches stay valid.
+    for name in ("series", "series-v7.1.3", "series-v7.3.8"):
         path = root / "patches" / name
         if path.exists():
             listed |= {"patches/" + line for line in path.read_text().splitlines()
