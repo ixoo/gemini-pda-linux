@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Sun, 27 Dec 2026 11:07:18 -0500
+Subject: [PATCH] drm/mediatek: dsi: use the read MT6797 timing at 1004 Mbit/s
+ too
+
+Some Gemini PDAs have a second panel, a Solomon SSD2092. The vendor kernel
+drives it in sync-pulse mode at 1004 Mbit/s per lane, where the NT36672 has
+burst mode at 880.
+
+Make the read TIMCON words a table by rate, and add the ones of a running
+SSD2092, which are also what the vendor's formula gives. In sync-pulse mode
+the sync has an end packet, so the loader's word counts are other ones: 4, 52
+and 68 for this panel, where the burst formula gives 8, 64 and 68.
+
+Nothing changes for the NT36672.
+---
+ drivers/gpu/drm/mediatek/mtk_dsi.c | 51 ++++++++++++++++++++----------
+ 1 file changed, 35 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index e30b514..1f56a2f 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -190,6 +190,11 @@ struct mtk_phy_timing {
+ 
+ struct phy;
+ 
++struct mtk_dsi_fixed_timcon {
++	u32 rate;
++	u32 timcon[4];
++};
++
+ struct mtk_dsi_driver_data {
+ 	const u32 reg_cmdq_off;
+ 	const u32 reg_vm_cmd_off;
+@@ -198,8 +203,8 @@ struct mtk_dsi_driver_data {
+ 	bool has_size_ctl;
+ 	bool cmdq_long_packet_ctl;
+ 	bool support_per_frame_lp;
+-	const u32 *fixed_timcon;
+-	u32 fixed_timcon_rate;
++	const struct mtk_dsi_fixed_timcon *fixed_timcon;
++	unsigned int num_fixed_timcon;
+ 	bool loader_porch_wc;
+ };
+ 
+@@ -253,6 +258,7 @@ static void mtk_dsi_mask(struct mtk_dsi *dsi, u32 offset, u32 mask, u32 data)
+ 
+ static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
+ {
++	unsigned int i;
+ 	u32 timcon0, timcon1, timcon2, timcon3;
+ 	u32 data_rate_mhz = DIV_ROUND_UP(dsi->data_rate, HZ_PER_MHZ);
+ 	struct mtk_phy_timing *timing = &dsi->phy_timing;
+@@ -292,12 +298,15 @@ static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
+ 		  FIELD_PREP(CLK_HS_POST, timing->clk_hs_post) |
+ 		  FIELD_PREP(CLK_HS_EXIT, timing->clk_hs_exit);
+ 
+-	if (dsi->driver_data->fixed_timcon &&
+-	    abs((s64)dsi->data_rate - dsi->driver_data->fixed_timcon_rate) < HZ_PER_MHZ) {
+-		timcon0 = dsi->driver_data->fixed_timcon[0];
+-		timcon1 = dsi->driver_data->fixed_timcon[1];
+-		timcon2 = dsi->driver_data->fixed_timcon[2];
+-		timcon3 = dsi->driver_data->fixed_timcon[3];
++	for (i = 0; i < dsi->driver_data->num_fixed_timcon; i++) {
++		const struct mtk_dsi_fixed_timcon *fixed = &dsi->driver_data->fixed_timcon[i];
++
++		if (abs((s64)dsi->data_rate - fixed->rate) >= HZ_PER_MHZ)
++			continue;
++		timcon0 = fixed->timcon[0];
++		timcon1 = fixed->timcon[1];
++		timcon2 = fixed->timcon[2];
++		timcon3 = fixed->timcon[3];
+ 	}
+ 
+ 	writel(timcon0, dsi->regs + DSI_PHY_TIMECON0);
+@@ -591,9 +600,15 @@ static void mtk_dsi_config_vdo_timing_loader(struct mtk_dsi *dsi)
+ {
+ 	struct videomode *vm = &dsi->vm;
+ 
+-	writel(ALIGN(vm->hsync_len * 3 - 4, 4), dsi->regs + DSI_HSA_WC);
+-	writel(ALIGN((vm->hback_porch + vm->hsync_len) * 3 - 10, 4),
+-	       dsi->regs + DSI_HBP_WC);
++	if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO_SYNC_PULSE) {
++		/* The sync has an end packet here: 4, 52 and 68 for the SSD2092's 4/20/26. */
++		writel(ALIGN(vm->hsync_len * 3 - 10, 4), dsi->regs + DSI_HSA_WC);
++		writel(ALIGN(vm->hback_porch * 3 - 10, 4), dsi->regs + DSI_HBP_WC);
++	} else {
++		writel(ALIGN(vm->hsync_len * 3 - 4, 4), dsi->regs + DSI_HSA_WC);
++		writel(ALIGN((vm->hback_porch + vm->hsync_len) * 3 - 10, 4),
++		       dsi->regs + DSI_HBP_WC);
++	}
+ 	writel(ALIGN(vm->hfront_porch * 3 - 12, 4), dsi->regs + DSI_HFP_WC);
+ }
+ 
+@@ -1335,17 +1350,21 @@ static const struct mtk_dsi_driver_data mt8173_dsi_driver_data = {
+ 	.reg_shadow_dbg_off = 0x190
+ };
+ 
+-/* TIMCON0-3 read back from the Gemini's running panel at 880 Mbit/s per lane. */
+-static const u32 mt6797_timcon_880mbps[] = {
+-	0x080f0708, 0x10280c20, 0x0a280100, 0x00102406,
++/*
++ * TIMCON0-3 read back from running Gemini panels: 880 Mbit/s per lane on the NT36672,
++ * and 1004 on the SSD2092, where the words are also what the vendor formula gives.
++ */
++static const struct mtk_dsi_fixed_timcon mt6797_timcon[] = {
++	{ 880000000, { 0x080f0708, 0x10280c20, 0x0a280100, 0x00102406 } },
++	{ 1004000000, { 0x0a12080a, 0x14320f28, 0x0d320100, 0x00141208 } },
+ };
+ 
+ static const struct mtk_dsi_driver_data mt6797_dsi_driver_data = {
+ 	.reg_cmdq_off = 0x200,
+ 	.reg_vm_cmd_off = 0x130,
+ 	.reg_shadow_dbg_off = 0x190,
+-	.fixed_timcon = mt6797_timcon_880mbps,
+-	.fixed_timcon_rate = 880000000,
++	.fixed_timcon = mt6797_timcon,
++	.num_fixed_timcon = ARRAY_SIZE(mt6797_timcon),
+ 	.loader_porch_wc = true,
+ };
+ 

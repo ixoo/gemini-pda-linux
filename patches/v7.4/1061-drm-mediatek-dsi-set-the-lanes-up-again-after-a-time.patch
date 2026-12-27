@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Sun, 27 Dec 2026 17:15:48 -0500
+Subject: [PATCH] drm/mediatek: dsi: set the lanes up again after a timed-out
+ command
+
+A command that times out resets the DSI engine, which drops the lanes, but
+lanes_ready stays set, so the next transfer runs on lanes that are down, and
+so does the video. Clear it with the reset, and make sure of the lanes and of
+the high-speed clock before the video starts. With the lanes up, both do
+nothing.
+
+The stale flag was found by hzykiss on a Gemini with the SSD2092 panel.
+---
+ drivers/gpu/drm/mediatek/mtk_dsi.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index 1f56a2f..2ebbec2 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -683,6 +683,8 @@ static s32 mtk_dsi_wait_for_irq_done(struct mtk_dsi *dsi, u32 irq_flag,
+ 
+ 		mtk_dsi_enable(dsi);
+ 		mtk_dsi_reset_engine(dsi);
++		/* The reset drops the lanes too, so the next transfer sets them up again. */
++		dsi->lanes_ready = false;
+ 	}
+ 
+ 	return ret;
+@@ -850,9 +852,11 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
+ 	if (dsi->enabled)
+ 		return;
+ 
++	/* A panel command that timed out leaves the lanes down. */
++	mtk_dsi_lane_ready(dsi);
++
+ 	mtk_dsi_set_mode(dsi);
+-	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
+-		mtk_dsi_clk_hs_mode(dsi, 1);
++	mtk_dsi_clk_hs_mode(dsi, 1);
+ 	mtk_dsi_start(dsi);
+ 
+ 	dsi->enabled = true;
