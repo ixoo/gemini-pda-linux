@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Sun, 27 Dec 2026 16:40:00 -0500
+Subject: [PATCH] wifi: mt6797: follow cfg80211's wiphy-lock regulatory locking
+
+Linux 7.4 moved cfg80211's regulatory core off RTNL: the reg_notifier now
+runs under the wiphy lock (and cfg80211's own mutex), without RTNL. The
+driver's ASSERT_RTNL() in the notifier and in the policy and record paths
+therefore fired on the first update after an association ("RTNL: assertion
+failed at .../mt6797/main.c"), tainting the kernel.
+
+Assert the wiphy lock instead, and take the wiphy lock rather than RTNL
+around the initial configuration in probe, which is what serializes it with
+a notifier arriving between registration and that sequence. The resume path
+already holds the wiphy lock.
+---
+ drivers/net/wireless/mediatek/mt6797/main.c | 22 +++++++++++----------
+ 1 file changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/main.c b/drivers/net/wireless/mediatek/mt6797/main.c
+index 32b335f..9173a8b 100644
+--- a/drivers/net/wireless/mediatek/mt6797/main.c
++++ b/drivers/net/wireless/mediatek/mt6797/main.c
+@@ -374,7 +374,7 @@ static int mt6797_mac_policy(struct mt6797_mac *mac,
+ 	struct ieee80211_channel *channel;
+ 	unsigned int i;
+ 
+-	ASSERT_RTNL();
++	lockdep_assert_wiphy(mac->hw->wiphy);
+ 	for (i = 0; i < MT6797_CHANNELS; i++) {
+ 		channel = &mac->channels[i];
+ 		/* A DFS channel is listed for passive scanning only. */
+@@ -486,10 +486,11 @@ static void mt6797_mac_regulatory(struct wiphy *wiphy,
+ 	int ret;
+ 
+ 	skb_queue_head_init(&discard);
+-	/* cfg80211 updates the channel flags/power before this RTNL callback.
+-	 * It may also call us before ieee80211_register_hw() returns.
++	/* cfg80211 updates the channel flags/power before this callback,
++	 * which runs under the wiphy lock. It may also call us before
++	 * ieee80211_register_hw() returns.
+ 	 */
+-	ASSERT_RTNL();
++	lockdep_assert_wiphy(wiphy);
+ 	mutex_lock(&mac->mutex);
+ 	if (mac->closing || mac->first_error)
+ 		goto out;
+@@ -2428,7 +2429,7 @@ static int mt6797_mac_load_record(struct mt6797_mac *mac,
+ 	struct mt6797_regulatory_payloads policy;
+ 	int ret;
+ 
+-	ASSERT_RTNL();
++	lockdep_assert_wiphy(mac->hw->wiphy);
+ 	commands = mt6797_wifi_record_commands(record);
+ 	ret = mt6797_mac_policy(mac, &policy);
+ 	if (ret)
+@@ -2481,7 +2482,7 @@ static int mt6797_mac_load_record(struct mt6797_mac *mac,
+ 	return ret;
+ }
+ 
+-/* Called with RTNL and the mutex held. */
++/* Called with the wiphy lock and the mutex held. */
+ static int mt6797_mac_configure(struct mt6797_mac *mac,
+ 				const struct mt6797_wifi_record *record,
+ 				bool reattach)
+@@ -2751,14 +2752,15 @@ static int mt6797_mac_register(struct device *dev, struct mt6797_hif *hif,
+ 	ret = ieee80211_register_hw(hw);
+ 	if (ret)
+ 		goto free_hw;
+-	/* Serialize with cfg80211's global channel updates, including a
+-	 * notifier arriving between registration and this initial sequence.
++	/* Serialize with cfg80211's channel updates, including a notifier
++	 * arriving between registration and this initial sequence; cfg80211
++	 * calls the notifier under the wiphy lock.
+ 	 */
+-	rtnl_lock();
++	wiphy_lock(hw->wiphy);
+ 	mutex_lock(&mac->mutex);
+ 	ret = mt6797_mac_configure(mac, record, reattach);
+ 	mutex_unlock(&mac->mutex);
+-	rtnl_unlock();
++	wiphy_unlock(hw->wiphy);
+ 	if (ret) {
+ 		ieee80211_unregister_hw(hw);
+ 		goto free_hw;

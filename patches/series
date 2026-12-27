@@ -1066,3 +1066,4 @@ v7.4/1055-power-supply-mt6351-fuel-gauge-end-a-rest-at-a-load.patch
 v7.4/1056-soc-mediatek-mt6797-spm-sleep-refuse-SODI-while-the-.patch
 v7.4/1057-wifi-mt6797-keep-the-WLAN-awake-between-replies.patch
 v7.4/1058-Bluetooth-btmt6797-take-the-address-from-the-unit-s-.patch
+v7.4/1059-wifi-mt6797-follow-cfg80211-s-wiphy-lock-regulatory-.patch
