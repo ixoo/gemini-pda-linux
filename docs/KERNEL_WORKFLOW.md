@@ -88,7 +88,7 @@ Author logical commits in a disposable Linux clone and export them with
 patches/
   series
   series-<named-experiment>
-  v7.3.11/
+  v7.4/
     0001-arm64-dts-mediatek-add-gemini-pda.patch
     0002-clk-mediatek-add-required-clock.patch
 ```
@@ -96,15 +96,16 @@ patches/
 `patches/series` is the canonical superset and ordering authority:
 
 ```text
-v7.3.11/0001-arm64-dts-mediatek-add-gemini-pda.patch
-v7.3.11/0002-clk-mediatek-add-required-clock.patch
+v7.4/0001-arm64-dts-mediatek-add-gemini-pda.patch
+v7.4/0002-clk-mediatek-add-required-clock.patch
 ```
 
 The 7.1.3 patches stay under `patches/v7.1.3/` and `patches/proposals/` as
 history for the experiments that link to them; `patches/series-v7.1.3` keeps
 their canonical order from before the 7.3.8 rebase. Likewise the 7.3.8 patches
 stay under `patches/v7.3.8/`, with their order in `patches/series-v7.3.8` from
-before the 7.3.11 rebase.
+before the 7.3.11 rebase, and the 7.3.11 patches under `patches/v7.3.11/`, with
+their order in `patches/series-v7.3.11` from before the 7.4 port.
 
 Blank lines and lines beginning with `#` are ignored. The build rejects:
 

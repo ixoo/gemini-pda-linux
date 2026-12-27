@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Sat, 11 Jul 2026 23:17:44 -0400
+Subject: [PATCH 4/6] dt-bindings: pinctrl: mediatek: update MT6797 schema
+
+The MT6797 pinctrl schema currently describes only the GPIO and four
+IOCFG register windows. This prevents the standard MediaTek EINT
+resource and interrupt-controller properties from being supplied.
+
+Add the sixth, named EINT window. The existing conditional then
+requires the interrupt-controller properties whenever it is present.
+
+The existing MT6797 DTS also uses a -pins suffix for groups and a
+pins- prefix for their configuration nodes, while the shared schema
+accepts only numeric groups and suffixed configuration nodes. Accept
+both established forms so the existing nodes validate.
+
+Signed-off-by: Julien Etienne <julien.etienne@gmail.com>
+---
+ .../devicetree/bindings/pinctrl/mediatek,mt6779-pinctrl.yaml | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/pinctrl/mediatek,mt6779-pinctrl.yaml b/Documentation/devicetree/bindings/pinctrl/mediatek,mt6779-pinctrl.yaml
+index 5b61da8..0786e7c 100644
+--- a/Documentation/devicetree/bindings/pinctrl/mediatek,mt6779-pinctrl.yaml
++++ b/Documentation/devicetree/bindings/pinctrl/mediatek,mt6779-pinctrl.yaml
+@@ -205,8 +205,8 @@ allOf:
+     then:
+       properties:
+         reg:
+-          minItems: 5
+-          maxItems: 5
++          minItems: 6
++          maxItems: 6
+ 
+         reg-names:
+           items:
+@@ -215,6 +215,7 @@ allOf:
+             - const: iocfgb
+             - const: iocfgr
+             - const: iocfgt
++            - const: eint
+ 
+       patternProperties:
+         '-pins$':

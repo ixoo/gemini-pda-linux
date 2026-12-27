@@ -1,10 +1,10 @@
 {
   "schema": 1,
   "kernel": {
-    "version": "7.3.11",
-    "released": "2026-12-23",
-    "source_url": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.11.tar.xz",
-    "sha256": "8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e"
+    "version": "7.4",
+    "released": "2026-12-20",
+    "source_url": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.4.tar.xz",
+    "sha256": "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6"
   },
   "architecture": "arm64",
   "patch_series": "patches/series",

@@ -5,7 +5,7 @@
 > of support.
 
 The mainline Linux kernel for the Gemini PDA, a 2018 pocket computer with a keyboard and a MediaTek
-MT6797 chip: Linux 7.3.11, and the patches and settings that it needs on this device. There is no copy of
+MT6797 chip: Linux 7.4, and the patches and settings that it needs on this device. There is no copy of
 Linux here. The build downloads it from kernel.org and checks it.
 
 **See it** at [pdalinux.com](https://pdalinux.com).
