@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Mon, 28 Dec 2026 16:30:00 -0500
+Subject: [PATCH] soc: mediatek: mt6797: bind the modem only where the
+ bootloader loaded it
+
+The Gemini device tree is the same for the Wi-Fi-only and the 4G model,
+so every MD1 driver used to probe on both: they mapped registers, took
+interrupts and registered /dev/mt6797-md1-fs-provider on a unit that has
+no modem.
+
+Ask the bootloader instead. It hands ccci,modem_info_v2 over in /chosen
+on a unit whose modem image it loaded. mt6797_md1_present() is true only
+when that hand-off is there, parses, reports no error and has the MD1
+load flag set. Without it the LK hand-off probe, boot-status observer,
+remap observer, EMI MPU, cold owner and CCCI transport return -ENODEV
+before they touch anything, and the calibration device is not created,
+so userspace has nothing to register. One line in the log says which
+case it is.
+
+The answer is read once and kept for the boot.
+
+---
+ drivers/net/wwan/mediatek/mtk_mt6797_ccci.c   |  3 ++
+ .../mediatek/mt6797-md1-boot-status-observe.c |  3 ++
+ drivers/soc/mediatek/mt6797-md1-cold-owner.c  |  3 ++
+ drivers/soc/mediatek/mt6797-md1-emi-mpu.c     |  3 ++
+ drivers/soc/mediatek/mt6797-md1-fs-provider.c |  6 ++++
+ .../mediatek/mt6797-md1-lk-handoff-probe.c    | 32 +++++++++++++++++++
+ .../soc/mediatek/mt6797-md1-remap-observe.c   |  3 ++
+ .../soc/mediatek/mt6797-md1-lk-handoff.h      |  8 +++++
+ 8 files changed, 61 insertions(+)
+
+diff --git a/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c b/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
+index 719af7b52..b4d6664d2 100644
+--- a/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
++++ b/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
+@@ -2767,6 +2767,9 @@ static int mt6797_ccci_probe(struct platform_device *pdev)
+ 	struct resource smem_res;
+ 	int ret;
+ 
++	if (!mt6797_md1_present())
++		return -ENODEV;
++
+ 	ret = mt6797_ccci_validate_resources(pdev);
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret,
+diff --git a/drivers/soc/mediatek/mt6797-md1-boot-status-observe.c b/drivers/soc/mediatek/mt6797-md1-boot-status-observe.c
+index a9248d2bb..dd6fe8769 100644
+--- a/drivers/soc/mediatek/mt6797-md1-boot-status-observe.c
++++ b/drivers/soc/mediatek/mt6797-md1-boot-status-observe.c
+@@ -227,6 +227,9 @@ static int mt6797_md1_boot_status_probe(struct platform_device *pdev)
+ 	unsigned int i;
+ 	int ret;
+ 
++	if (!mt6797_md1_present())
++		return -ENODEV;
++
+ 	if (!device_property_read_bool(dev,
+ 				       "mediatek,experimental-md1-boot-status"))
+ 		return dev_err_probe(dev, -EPERM,
+diff --git a/drivers/soc/mediatek/mt6797-md1-cold-owner.c b/drivers/soc/mediatek/mt6797-md1-cold-owner.c
+index 825c4d907..3fc2d90b6 100644
+--- a/drivers/soc/mediatek/mt6797-md1-cold-owner.c
++++ b/drivers/soc/mediatek/mt6797-md1-cold-owner.c
+@@ -2262,6 +2262,9 @@ static int mt6797_md1_cold_owner_probe(struct platform_device *pdev)
+ 	unsigned int i;
+ 	int ret;
+ 
++	if (!mt6797_md1_present())
++		return -ENODEV;
++
+ 	if (!device_property_read_bool(&pdev->dev,
+ 				       "mediatek,experimental-md1-cold-owner") ||
+ 	    !device_property_read_bool(&pdev->dev,
+diff --git a/drivers/soc/mediatek/mt6797-md1-emi-mpu.c b/drivers/soc/mediatek/mt6797-md1-emi-mpu.c
+index 117129fd1..b003e23c2 100644
+--- a/drivers/soc/mediatek/mt6797-md1-emi-mpu.c
++++ b/drivers/soc/mediatek/mt6797-md1-emi-mpu.c
+@@ -183,6 +183,9 @@ static int mt6797_md1_emi_mpu_probe(struct platform_device *pdev)
+ {
+ 	struct mt6797_md1_emi_mpu *mpu;
+ 
++	if (!mt6797_md1_present())
++		return -ENODEV;
++
+ 	if (!device_property_read_bool(&pdev->dev,
+ 				       "mediatek,experimental-md1-emi-mpu"))
+ 		return dev_err_probe(&pdev->dev, -EPERM,
+diff --git a/drivers/soc/mediatek/mt6797-md1-fs-provider.c b/drivers/soc/mediatek/mt6797-md1-fs-provider.c
+index a1e7a6726..a1ad562b4 100644
+--- a/drivers/soc/mediatek/mt6797-md1-fs-provider.c
++++ b/drivers/soc/mediatek/mt6797-md1-fs-provider.c
+@@ -23,6 +23,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/user_namespace.h>
+ #include <linux/soc/mediatek/mt6797-md1-fs-provider.h>
++#include <linux/soc/mediatek/mt6797-md1-lk-handoff.h>
+ #include <uapi/linux/mt6797_md1_fs.h>
+ #include <uapi/linux/major.h>
+ #include "mt6797-md1-fs-state.h"
+@@ -1798,6 +1799,11 @@ static struct miscdevice mt6797_fs_device = {
+ 
+ static int __init mt6797_fs_init(void)
+ {
++#if IS_ENABLED(CONFIG_MTK_MT6797_MD1_LK_HANDOFF_PROBE)
++	/* No modem, so no calibration to register: userspace finds no device. */
++	if (!mt6797_md1_present())
++		return 0;
++#endif
+ 	return misc_register(&mt6797_fs_device);
+ }
+ device_initcall(mt6797_fs_init);
+diff --git a/drivers/soc/mediatek/mt6797-md1-lk-handoff-probe.c b/drivers/soc/mediatek/mt6797-md1-lk-handoff-probe.c
+index fcae900f7..1878e7f89 100644
+--- a/drivers/soc/mediatek/mt6797-md1-lk-handoff-probe.c
++++ b/drivers/soc/mediatek/mt6797-md1-lk-handoff-probe.c
+@@ -558,6 +558,35 @@ static void mt6797_md3_lk_preserve(struct device *dev,
+ 	mutex_unlock(&mt6797_md1_lk_handoff_plan_lock);
+ }
+ 
++bool mt6797_md1_present(void)
++{
++	static int present = -1;
++	struct mt6797_md1_lk_info info;
++	struct device_node *chosen;
++	const void *data;
++	int len;
++
++	if (present >= 0)
++		return present;
++
++	present = 0;
++	chosen = of_find_node_by_path("/chosen");
++	if (!chosen)
++		goto out;
++	data = of_get_property(chosen, "ccci,modem_info_v2", &len);
++	if (data && len >= 0 && !mt6797_md1_lk_info_parse_v2(data, len, &info) &&
++	    !info.error && !info.md_error[MT6797_MD1_LK_MD1_INDEX] &&
++	    (info.load_flags & MT6797_MD1_LK_MD1_LOAD_FLAG))
++		present = 1;
++	of_node_put(chosen);
++out:
++	pr_info("mt6797-md1: %s\n", present ?
++		"the bootloader loaded the modem" :
++		"no modem loaded by the bootloader; the modem drivers stay off");
++	return present;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_present);
++
+ static int mt6797_md1_lk_handoff_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -585,6 +614,9 @@ static int mt6797_md1_lk_handoff_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, -EPERM,
+ 			"LK probe requires read-only DT configuration\n");
+ 
++	if (!mt6797_md1_present())
++		return -ENODEV;
++
+ 	chosen = of_find_node_by_path("/chosen");
+ 	if (!chosen)
+ 		return dev_err_probe(dev, -ENODEV, "missing /chosen LK hand-off\n");
+diff --git a/drivers/soc/mediatek/mt6797-md1-remap-observe.c b/drivers/soc/mediatek/mt6797-md1-remap-observe.c
+index 8ebb63732..90971d8b9 100644
+--- a/drivers/soc/mediatek/mt6797-md1-remap-observe.c
++++ b/drivers/soc/mediatek/mt6797-md1-remap-observe.c
+@@ -88,6 +88,9 @@ static int mt6797_md1_remap_observe_probe(struct platform_device *pdev)
+ 	void __iomem *base;
+ 	int ret;
+ 
++	if (!mt6797_md1_present())
++		return -ENODEV;
++
+ 	if (!device_property_read_bool(dev,
+ 		"mediatek,experimental-md1-remap-observe") ||
+ 	    !device_property_read_bool(dev,
+diff --git a/include/linux/soc/mediatek/mt6797-md1-lk-handoff.h b/include/linux/soc/mediatek/mt6797-md1-lk-handoff.h
+index b95309fa9..f3eba7a82 100644
+--- a/include/linux/soc/mediatek/mt6797-md1-lk-handoff.h
++++ b/include/linux/soc/mediatek/mt6797-md1-lk-handoff.h
+@@ -115,6 +115,14 @@ enum mt6797_md1_lk_md1_load_evidence {
+  */
+ bool mt6797_md1_lk_handoff_image_loaded(void);
+ 
++/*
++ * Whether this unit has a modem to drive: the bootloader handed over
++ * ccci,modem_info_v2 in /chosen, reported no error, and loaded the MD1 image.
++ * A Gemini without a modem gets false, and every MD1 driver then stays
++ * unbound, without touching the hardware. Reads only /chosen.
++ */
++bool mt6797_md1_present(void);
++
+ /*
+  * Copy the plan only after the separately gated probe has fully validated LK
+  * table/header/carve-out inputs. This is source-derived diagnostic data, not
+-- 
+2.43.0

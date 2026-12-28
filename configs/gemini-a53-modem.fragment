@@ -1,6 +1,7 @@
 # The MT6797's own modem (MD1), for the Gemini 4G (X25), in the release kernel.
-# It stays off until userspace registers the unit's own calibration through
-# /dev/mt6797-md1-fs-provider. A Wi-Fi-only unit has none, so there it never starts.
+# Its drivers bind only where the bootloader loaded the modem (patch 1104), and
+# it stays off until userspace registers the unit's own calibration through
+# /dev/mt6797-md1-fs-provider.
 # Firmware and calibration are not in this repository. See docs/MODEM_BRINGUP.md.
 # Off in the usbdiag fragment.
 CONFIG_WWAN=y

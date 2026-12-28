@@ -6,10 +6,23 @@
 > has the tests.
 
 The `mt6797-a53-release` profile includes the MT6797 MD1 CCCI/CLDMA driver and its power and calibration
-parts, patches 1081 to 1103, through `patches/series-a53-release` and
-`configs/gemini-a53-modem.fragment`. The station profile has neither. The modem stays off until userspace
-registers this unit's own calibration files through `/dev/mt6797-md1-fs-provider`, so a Gemini
-without them never starts it. That is expected of the Wi-Fi model, but was not checked on one.
+parts, patches 1081 to 1104, through `patches/series-a53-release` and
+`configs/gemini-a53-modem.fragment`. The station profile has neither.
+
+The modem drivers bind only where the bootloader loaded the modem: patch 1104 reads the bootloader's
+`ccci,modem_info_v2` in `/chosen` once, and without it, or without the MD1 load flag in it, no MD1 driver
+probes and `/dev/mt6797-md1-fs-provider` is not created. The log says `mt6797-md1: no modem loaded by the
+bootloader; the modem drivers stay off`. Where the modem is there, it still stays off until userspace
+registers this unit's own calibration files through `/dev/mt6797-md1-fs-provider`.
+
+What the bootloader of a Wi-Fi-only Gemini hands over was not checked yet. On one, with any kernel:
+
+```sh
+ls /proc/device-tree/chosen/ | grep ccci
+od -An -tu4 -j24 -N8 /proc/device-tree/chosen/ccci,modem_info_v2   # load flags, MD1 error
+```
+
+No such file, an even first number, or a second number other than 0 means the drivers stay off there.
 
 ## Where the driver comes from
 
