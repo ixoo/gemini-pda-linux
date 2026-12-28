@@ -1,0 +1,692 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 16:11:04 +0100
+Subject: [PATCH] wifi: mt6797: support WPA3-Personal and management frame protection
+
+The driver took only WPA2-PSK without management frame protection, so an
+access point that requires WPA3 could not be joined.
+
+Offer BIP-CMAC-128 and MFP_CAPABLE. mac80211 checks broadcast management
+frames and encrypts its own; the firmware decrypts protected unicast ones
+and strips their CCMP header, so check their packet number here and pass
+them up as decrypted. Let SAE authentication messages through in both
+directions, accept the RSN elements of SAE and PSK-SHA256, and wait when
+an access point asks for it with status 30.
+
+The driver's own deauthentication is made while the pairwise key is
+installed, as an access point ignores a clear one after that. Its packet
+number is far above any that mac80211 will use.
+
+Tested with hostapd on OpenWrt: SAE, hash-to-element, mixed WPA2 and WPA3,
+and WPA2 with protection required.
+
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+---
+ drivers/net/wireless/mediatek/mt6797/Kconfig    |   1 +
+ drivers/net/wireless/mediatek/mt6797/data.c     | 107 ++++++++++++++++-
+ drivers/net/wireless/mediatek/mt6797/join.c     | 137 +++++++++++++++++++---
+ drivers/net/wireless/mediatek/mt6797/mac-priv.h |  29 +++++
+ drivers/net/wireless/mediatek/mt6797/main.c     | 106 ++++++++++++++++-
+ drivers/net/wireless/mediatek/mt6797/mcu.h      |   7 +-
+ 6 files changed, 360 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/Kconfig b/drivers/net/wireless/mediatek/mt6797/Kconfig
+index edfa144..d1ec663 100644
+--- a/drivers/net/wireless/mediatek/mt6797/Kconfig
++++ b/drivers/net/wireless/mediatek/mt6797/Kconfig
+@@ -15,6 +15,7 @@ config MT6797_HIF_CORE
+ config MT6797_MAC80211
+ 	tristate "MT6797 WLAN mac80211 station driver"
+ 	depends on MT6797_HIF_CORE && MTK_MT6797_CONSYS && MAC80211
++	select CRYPTO_LIB_AES_CCM
+ 	default n
+ 	help
+ 	  Register the MT6797 WLAN function with mac80211 as a managed-mode
+diff --git a/drivers/net/wireless/mediatek/mt6797/data.c b/drivers/net/wireless/mediatek/mt6797/data.c
+index f78cd10..0bb4f01 100644
+--- a/drivers/net/wireless/mediatek/mt6797/data.c
++++ b/drivers/net/wireless/mediatek/mt6797/data.c
+@@ -60,9 +60,14 @@ mt6797_join_rx_frame(const unsigned char *packet, size_t bytes,
+ 	for (i = 0; i < 6; i++)
+ 		if (f[4 + i] != own[i] || f[10 + i] != ap[i] || f[16 + i] != ap[i])
+ 			return false;
+-	/* This admission uses only Open System response transaction 2. */
+-	if (subtype == 11 && (mt6797_join_le16(f + 24) ||
+-			      mt6797_join_le16(f + 26) != 2 || length != 30))
++	/* The Open System response is transaction 2 and nothing more. */
++	if (subtype == 11 && !mt6797_join_le16(f + 24) &&
++	    (mt6797_join_le16(f + 26) != 2 || length != 30))
++		return false;
++	/* Or SAE, whose two messages the supplicant reads. */
++	if (subtype == 11 && mt6797_join_le16(f + 24) &&
++	    (mt6797_join_le16(f + 24) != WLAN_AUTH_SAE ||
++	     mt6797_join_le16(f + 26) < 1 || mt6797_join_le16(f + 26) > 2))
+ 		return false;
+ 	/* Association response IEs must be complete, never truncated. */
+ 	if (subtype == 1 || subtype == 3) {
+@@ -71,7 +76,7 @@ mt6797_join_rx_frame(const unsigned char *packet, size_t bytes,
+ 				return false;
+ 			ie += 2 + f[ie + 1];
+ 		}
+-	} else if (length != minimum) {
++	} else if (length != minimum && subtype != 11) {
+ 		return false;
+ 	}
+ 	if (packet[vector + 9] > 220)
+@@ -1589,6 +1594,97 @@ void mt6797_rx_reorder_drop(struct mt6797_mac *mac)
+ 	mac->rx_reorder_pending = 0;
+ }
+ 
++/* The firmware decrypts a protected unicast management frame and strips its
++ * CCMP header and MIC: status 0xe000, security mode CCMP, the pairwise entry
++ * and the packet number in group 1. A clear one has the cipher-mismatch bit
++ * (0xe004). The packet number must exceed the last management frame's; it is
++ * a sequence of its own, apart from the data's.
++ */
++static bool mt6797_mfp_decrypted(struct mt6797_mac *mac, const u8 *p, unsigned int fc,
++				 bool *replay)
++{
++	unsigned int type = mt6797_join_le16(p + 2), i;
++	u8 pn[6];
++
++	*replay = false;
++	if (!(fc & 0x4000) || !(type & 0x0200) || p[8] != 1 || p[9] != 0x40 ||
++	    mt6797_join_le16(p + 10) != 0xe000)
++		return false;
++	p += type & 0x1000 ? 32 : 16;
++	for (i = 0; i < 6; i++)
++		pn[i] = p[5 - i];
++	if (memcmp(pn, mac->join_mfp_pn, 6) <= 0) {
++		*replay = true;
++		return false;
++	}
++	memcpy(mac->join_mfp_pn, pn, 6);
++	return true;
++}
++
++/* With management frame protection the access point's deauthentications,
++ * disassociations and SA queries go to mac80211, which refuses a clear one
++ * and checks a broadcast one's MIC. Returns 1 for a frame taken, else 0.
++ */
++int mt6797_mfp_rx(struct mt6797_mac *mac, size_t bytes, struct sk_buff_head *received)
++{
++	const u8 *p = mac->join_packet, *f;
++	struct ieee80211_rx_status *status;
++	unsigned int fc, subtype;
++	bool decrypted, replay;
++	struct sk_buff *skb;
++	size_t offset;
++	int rcpi;
++
++	if (!mac->join_mfp || bytes < 16 || bytes > 4096 ||
++	    mt6797_join_le16(p) != bytes || (p[6] & 0x80) || (p[6] & 0x3f) != 24)
++		return 0;
++	offset = mt6797_eapol_rxd_bytes(p, bytes);
++	if (!offset)
++		return 0;
++	if (p[6] & 0x40)
++		offset += 2;
++	if (offset + 26 > bytes)
++		return 0;
++	f = p + offset;
++	fc = mt6797_join_le16(f);
++	subtype = (fc >> 4) & 15;
++	if ((fc & 0x870f) || (subtype != 10 && subtype != 12 && subtype != 13) ||
++	    !ether_addr_equal(f + 10, mac->join_ap) ||
++	    !ether_addr_equal(f + 16, mac->join_ap) ||
++	    (!ether_addr_equal(f + 4, mac->hw->wiphy->perm_addr) &&
++	     !is_broadcast_ether_addr(f + 4)))
++		return 0;
++	if (++mac->join_mfp_rx[!!(fc & 0x4000)] <= 8)
++		dev_info(wiphy_dev(mac->hw->wiphy),
++			 "one-shot WLAN robust management rx: n=%u fc=0x%04x group=%u bytes=%zu type=0x%04x wlan=%u sec=0x%02x status=0x%04x\n",
++			 mac->join_mfp_rx[!!(fc & 0x4000)], fc, f[4] & 1, bytes - offset,
++			 mt6797_join_le16(p + 2), p[8], p[9], mt6797_join_le16(p + 10));
++	/* FCS or ICV error */
++	if (mt6797_join_le16(p + 10) & 0x0012)
++		return 1;
++	decrypted = mt6797_mfp_decrypted(mac, p, fc, &replay);
++	if (replay)
++		return 1;
++	skb = dev_alloc_skb(bytes - offset);
++	if (!skb)
++		return -ENOMEM;
++	skb_put_data(skb, f, bytes - offset);
++	status = IEEE80211_SKB_RXCB(skb);
++	memset(status, 0, sizeof(*status));
++	status->band = mac->join_chan_band;
++	status->freq = mac->join_chan_freq;
++	if (decrypted)
++		status->flag = RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED |
++			       RX_FLAG_MIC_STRIPPED | RX_FLAG_PN_VALIDATED;
++	rcpi = mt6797_ccmp_rx_rcpi(p);
++	if (rcpi >= 0)
++		status->signal = rcpi / 2 - 110;
++	else
++		status->flag |= RX_FLAG_NO_SIGNAL_VAL;
++	__skb_queue_tail(received, skb);
++	return 1;
++}
++
+ /* A pairwise QoS data frame on a TID with a block-ack session passes its
+  * window first (0321), aggregated or not, so that its TID's frames reach
+  * the PN check in sequence order; every other frame goes to the checks
+@@ -1656,8 +1752,7 @@ bool mt6797_ccmp_deauth_retire(struct mt6797_mac *mac, u64 now,
+ 	    !mac->join_cleanup_requested || mac->join_cleanup_done || mac->join_cleanup_stage ||
+ 	    !mac->join_sta_active || mac->native_diag_state != MT6797_ND_CLOSED ||
+ 	    !mac->join_internal || mac->join_inflight != mac->join_internal ||
+-	    mac->join_inflight_data || mac->join_internal->len != 26 ||
+-	    mt6797_join_le16(mac->join_internal->data) != 0x00c0 ||
++	    mac->join_inflight_data || !mt6797_join_own_deauth(mac->join_internal) ||
+ 	    !mac->join_pid || mac->join_pid > 127 || mac->join_page_debt > 1 ||
+ 	    mac->join_credit_pending || mac->join_data_page_debt ||
+ 	    now < mac->join_frame_deadline || now >= mac->join_deadline ||
+diff --git a/drivers/net/wireless/mediatek/mt6797/join.c b/drivers/net/wireless/mediatek/mt6797/join.c
+index 03c6bdf..a512255 100644
+--- a/drivers/net/wireless/mediatek/mt6797/join.c
++++ b/drivers/net/wireless/mediatek/mt6797/join.c
+@@ -411,6 +411,20 @@ static void mt6797_join_assoc_wmm(struct mt6797_mac *mac, const u8 *f, size_t n)
+ 	}
+ }
+ 
++/* The wait, in ms, that an access point asks for with status 30. */
++static unsigned int mt6797_join_comeback(const struct mt6797_mac *mac, const u8 *f, size_t n)
++{
++	size_t e;
++
++	if (mac->join_assoc_status != WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY)
++		return 0;
++	for (e = 30; e + 2 <= n && f[e + 1] <= n - e - 2; e += 2 + f[e + 1])
++		if (f[e] == WLAN_EID_TIMEOUT_INTERVAL && f[e + 1] == 5 &&
++		    f[e + 2] == WLAN_TIMEOUT_ASSOC_COMEBACK)
++			return min(get_unaligned_le32(f + e + 3), 10000U) * 1024 / 1000 + 1;
++	return 0;
++}
++
+ /* The one RSN element body this admission accepts in an association request:
+  * RSN version 1, group cipher CCMP, one pairwise cipher CCMP, one AKM PSK,
+  * RSN capabilities 0 or 0x000c. The first 18 bytes are the element the
+@@ -436,12 +450,41 @@ static bool mt6797_join_rsn_capabilities(const u8 *capabilities)
+ 	return value == 0 || value == 0x000c;
+ }
+ 
++/* The same body with management frame protection: the AKM PSK, PSK-SHA256 or
++ * SAE, the capable bit and perhaps the required one, then optionally at most
++ * one PMKID, and optionally BIP-CMAC-128 as the group management cipher.
++ */
++static bool mt6797_join_rsn_mfp(const u8 *body, unsigned int bytes)
++{
++	static const u8 bip[4] = { 0x00, 0x0f, 0xac, 0x06 };
++	unsigned int capabilities, akm, pmkids;
++
++	if (bytes < 20 || memcmp(body, mt6797_join_rsn_body, 17))
++		return false;
++	akm = body[17];
++	capabilities = mt6797_join_le16(body + 18);
++	/* SAE without protection is the access point's to refuse. */
++	if ((akm != 2 && akm != 6 && akm != 8) || (akm != 8 && !(capabilities & 0x0080)) ||
++	    (capabilities & ~0x00ccU))
++		return false;
++	if (bytes == 20)
++		return true;
++	if (bytes < 22)
++		return false;
++	pmkids = mt6797_join_le16(body + 20);
++	if (pmkids > 1)
++		return false;
++	bytes -= 22 + 16 * pmkids;
++	return !bytes || (bytes == 4 && !memcmp(body + 22 + 16 * pmkids, bip, 4));
++}
++
+ /* Called with join_queue.lock held. */
+ bool mt6797_join_attempt_open(const struct mt6797_mac *mac,
+ 			      unsigned int subtype)
+ {
+ 	if (subtype == 11)
+-		return mac->join_auth_attempts < MT6797_JOIN_ATTEMPTS;
++		return mac->join_auth_attempts < (mac->join_sae ? MT6797_JOIN_SAE_ATTEMPTS :
++						  MT6797_JOIN_ATTEMPTS);
+ 	if (subtype == 0 || subtype == 2)
+ 		return mac->join_assoc_attempts < MT6797_JOIN_ATTEMPTS;
+ 	return !(mac->join_seen & BIT(subtype));
+@@ -473,6 +516,14 @@ static bool mt6797_mac_join_frame(struct mt6797_mac *mac, struct sk_buff *skb)
+ 		return false;
+ 	fc = mt6797_join_le16(f);
+ 	subtype = (fc >> 4) & 15;
++	/* Encrypted by mac80211 (an SA query) or at the key's installation. */
++	if ((fc & ~0x4000U) != fc)
++		return mac->join_mfp && !(fc & 0xbf0f) && !(f[22] & 15) && n >= 42 &&
++		       (skb == mac->join_internal ? mt6797_join_own_deauth(skb) :
++						    subtype == 13) &&
++		       ether_addr_equal(f + 4, mac->join_ap) &&
++		       ether_addr_equal(f + 10, mac->hw->wiphy->perm_addr) &&
++		       ether_addr_equal(f + 16, mac->join_ap);
+ 	if ((fc & 0xff0f) || (f[22] & 15) ||
+ 	    !(mac->join_tx_allowed & BIT(subtype)) ||
+ 					!ether_addr_equal(f + 4, mac->join_ap) ||
+@@ -490,6 +541,15 @@ static bool mt6797_mac_join_frame(struct mt6797_mac *mac, struct sk_buff *skb)
+ 		mac->join_wmm_requested = false;
+ 		mac->join_ht_requested = false;
+ 	}
++	if (subtype == 11 && mt6797_join_le16(f + 24) == WLAN_AUTH_SAE) {
++		unsigned int transaction = mt6797_join_le16(f + 26);
++
++		if (transaction < 1 || transaction > 2)
++			return false;
++		mac->join_sae = true;
++		mac->join_sae_sent = transaction;
++		return true;
++	}
+ 	if (subtype == 11)
+ 		return n == 30 && !mt6797_join_le16(f + 24) &&
+ 	 mt6797_join_le16(f + 26) == 1 && !mt6797_join_le16(f + 28);
+@@ -511,11 +571,12 @@ static bool mt6797_mac_join_frame(struct mt6797_mac *mac, struct sk_buff *skb)
+ 		 */
+ 		if (f[ie] == WLAN_EID_RSN) {
+ 			if (++rsn_count != 1 ||
+-			    f[ie + 1] != sizeof(mt6797_join_rsn_body) + 2 ||
+-			    memcmp(f + ie + 2, mt6797_join_rsn_body,
+-				   sizeof(mt6797_join_rsn_body)) ||
+-			    !mt6797_join_rsn_capabilities(f + ie + 2 +
+-							  sizeof(mt6797_join_rsn_body))) {
++			    (!mt6797_join_rsn_mfp(f + ie + 2, f[ie + 1]) &&
++			     (f[ie + 1] != sizeof(mt6797_join_rsn_body) + 2 ||
++			      memcmp(f + ie + 2, mt6797_join_rsn_body,
++				     sizeof(mt6797_join_rsn_body)) ||
++			      !mt6797_join_rsn_capabilities(f + ie + 2 +
++							    sizeof(mt6797_join_rsn_body))))) {
+ 				dev_info(wiphy_dev(mac->hw->wiphy),
+ 					 "one-shot WLAN join frame element refused: subtype=%u id=0x%02x len=%u count=%u\n",
+ 					 subtype, f[ie], f[ie + 1], rsn_count);
+@@ -677,9 +738,17 @@ static void mt6797_mac_join_rearm(struct mt6797_mac *mac)
+ 	mac->join_peer_ready = false;
+ 	mac->join_auth_received = false;
+ 	mac->join_auth_ok = false;
++	mac->join_sae = false;
++	mac->join_sae_last = 0;
++	mac->join_sae_sent = 0;
++	mac->join_mfp = false;
++	mac->join_mfp_deauth_ready = false;
++	memset(mac->join_mfp_rx, 0, sizeof(mac->join_mfp_rx));
++	memset(mac->join_mfp_pn, 0, sizeof(mac->join_mfp_pn));
+ 	mac->join_authenticated = false;
+ 	mac->join_assoc_received = false;
+ 	mac->join_assoc_status = 0;
++	mac->join_comeback_ms = 0;
+ 	mac->join_aid = 0;
+ 	mac->join_bss_valid = false;
+ 	/* join_channel_valid and join_sco follow the operating channel: mac80211
+@@ -1389,8 +1458,7 @@ static int mt6797_mac_join_cleanup_step(struct mt6797_mac *mac)
+ 	if (queued && mt6797_ccmp_pm_holds_deauth(mac) && mac->join_internal &&
+ 	    skb_queue_len(&mac->join_queue) == 1 &&
+ 	    skb_peek(&mac->join_queue) == mac->join_internal &&
+-	    mac->join_internal->len == 26 &&
+-	    mt6797_join_le16(mac->join_internal->data) == 0x00c0)
++	    mt6797_join_own_deauth(mac->join_internal))
+ 		queued = false;
+ 	spin_unlock_irqrestore(&mac->join_queue.lock, flags);
+ 	if (queued || mac->join_inflight || mac->data_slots.count ||
+@@ -2365,6 +2433,9 @@ select_more:
+ 					if (!mt6797_ccmp_data_room(mac, walk->len))
+ 						continue;
+ 				} else if (mac->data_slots.count) {
++					/* An SA query has a deadline: no more data first. */
++					if (!data && walk != mac->join_internal)
++						break;
+ 					continue;
+ 				}
+ 				__skb_unlink(walk, &mac->join_queue);
+@@ -2957,6 +3028,15 @@ submitted:
+ 						goto failed;
+ 					continue;
+ 				}
++				if (admitted) {
++					ret = mt6797_mfp_rx(mac, rx.logical_bytes, &received);
++					if (ret < 0)
++						goto failed;
++					if (ret) {
++						ret = 0;
++						continue;
++					}
++				}
+ 				if (admitted)
+ 					ret = mt6797_ccmp_queue_rx(mac, rx.logical_bytes,
+ 								   &received);
+@@ -2978,10 +3058,27 @@ submitted:
+ 				 * misses our acknowledgement, so one we don't wait for is the
+ 				 * air's, not a fault.
+ 				 */
+-				if (!(mac->join_submitted & BIT(11)) || mac->join_auth_received)
++				bool sae = get_unaligned_le16(body + 24) == WLAN_AUTH_SAE;
++
++				if (!(mac->join_submitted & BIT(11)) || sae != mac->join_sae)
++					continue;
++				if (sae) {
++					/* Each message once: mac80211 takes a repeat for
++					 * an error.
++					 */
++					if (mac->join_auth_ok ||
++					    get_unaligned_le16(body + 26) < mac->join_sae_sent ||
++					    ((get_unaligned_le16(body) & 0x0800) &&
++					     mac->join_auth_received &&
++					     mac->join_sae_last == get_unaligned_le16(body + 22)))
++						continue;
++					mac->join_sae_last = get_unaligned_le16(body + 22);
++				} else if (mac->join_auth_received) {
+ 					continue;
++				}
+ 				mac->join_auth_received = true;
+-				mac->join_auth_ok = !get_unaligned_le16(body + 28);
++				mac->join_auth_ok = !get_unaligned_le16(body + 28) &&
++					(!sae || get_unaligned_le16(body + 26) == 2);
+ 				dev_info(wiphy_dev(mac->hw->wiphy),
+ 					 "one-shot WLAN join RX: subtype=11 status=%u\n",
+ 					 get_unaligned_le16(body + 28));
+@@ -2999,6 +3096,7 @@ submitted:
+ 				dev_info(wiphy_dev(mac->hw->wiphy),
+ 					 "one-shot WLAN join RX: subtype=%u status=%u\n",
+ 					 frame.subtype, mac->join_assoc_status);
++				mac->join_comeback_ms = mt6797_join_comeback(mac, body, frame.bytes);
+ 				mt6797_join_assoc_wmm(mac, body, frame.bytes);
+ 				mt6797_join_assoc_ht(mac, body, frame.bytes);
+ 				if (!mac->join_assoc_status &&
+@@ -3012,7 +3110,10 @@ submitted:
+ 			 */
+ 			if (mac->join_inflight && !mac->join_inflight_data &&
+ 			    mac->join_inflight != mac->join_internal &&
+-			    ((frame.subtype == 11 && mt6797_join_inflight_is(mac, 11)) ||
++			    ((frame.subtype == 11 && mt6797_join_inflight_is(mac, 11) &&
++			      (!mac->join_sae ||
++			       get_unaligned_le16(body + 26) ==
++			       get_unaligned_le16(mac->join_inflight->data + 26))) ||
+ 			     (frame.subtype == 1 && mt6797_join_inflight_is(mac, 0)) ||
+ 			     (frame.subtype == 3 && mt6797_join_inflight_is(mac, 2)))) {
+ 				if (mac->join_pid != MT6797_JOIN_PID_RESERVED &&
+@@ -3707,16 +3808,22 @@ int mt6797_mac_join_request_cleanup(struct mt6797_mac *mac)
+ 		     (!mac->join_channel_granted ||
+ 		      ktime_get_ns() + 1200 * NSEC_PER_MSEC >= mac->join_grant_deadline)))
+ 			return -ETIMEDOUT;
+-		skb = dev_alloc_skb(26);
++		skb = dev_alloc_skb(MT6797_JOIN_MFP_DEAUTH_BYTES);
+ 		if (!skb)
+ 			return -ENOMEM;
+-		frame = skb_put_zero(skb, 26);
+-		put_unaligned_le16(IEEE80211_STYPE_DEAUTH, frame);
++		/* The access point ignores a clear one after protection began. */
++		if (mac->join_mfp_deauth_ready) {
++			frame = skb_put_data(skb, mac->join_mfp_deauth,
++					     sizeof(mac->join_mfp_deauth));
++		} else {
++			frame = skb_put_zero(skb, 26);
++			put_unaligned_le16(IEEE80211_STYPE_DEAUTH, frame);
++			put_unaligned_le16(WLAN_REASON_DEAUTH_LEAVING, frame + 24);
++		}
+ 		ether_addr_copy(frame + 4, mac->join_ap);
+ 		ether_addr_copy(frame + 10, mac->hw->wiphy->perm_addr);
+ 		ether_addr_copy(frame + 16, mac->join_ap);
+ 		put_unaligned_le16(((mac->join_last_sequence + 1) & 0xfff) << 4, frame + 22);
+-		put_unaligned_le16(WLAN_REASON_DEAUTH_LEAVING, frame + 24);
+ 		memset(IEEE80211_SKB_CB(skb), 0, sizeof(struct ieee80211_tx_info));
+ 		IEEE80211_SKB_CB(skb)->band = mac->join_chan_band;
+ 	}
+diff --git a/drivers/net/wireless/mediatek/mt6797/mac-priv.h b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+index d9c9f70..808a0d2 100644
+--- a/drivers/net/wireless/mediatek/mt6797/mac-priv.h
++++ b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+@@ -59,6 +59,18 @@ struct mt6797_scan_frame {
+ 	unsigned int channel, rcpi;
+ };
+ 
++/* Header, CCMP header, reason code and MIC. */
++#define MT6797_JOIN_MFP_DEAUTH_BYTES (24 + 8 + 2 + 8)
++
++/* The driver's own deauthentication, clear or protected. */
++static inline bool mt6797_join_own_deauth(const struct sk_buff *skb)
++{
++	unsigned int fc = get_unaligned_le16(skb->data);
++
++	return (skb->len == 26 && fc == 0x00c0) ||
++	       (skb->len == MT6797_JOIN_MFP_DEAUTH_BYTES && fc == 0x40c0);
++}
++
+ struct mt6797_join_rx_frame {
+ 	size_t offset, bytes;
+ 	unsigned char subtype, rcpi;
+@@ -621,8 +633,22 @@ struct mt6797_mac {
+ 		unsigned int tx_sturdy; /* data frames still to go at 6 Mbit/s */
+ 		bool join_scan_ready, join_peer_used, join_peer_ready;
+ 		bool join_auth_received, join_auth_ok, join_authenticated;
++		/* WPA3: an SAE exchange is under way, and the sequence control of
++		 * the access point's last message in it.
++		 */
++		bool join_sae;
++		u8 join_sae_sent; /* our own last message in it */
++		u16 join_sae_last;
++		/* Management frame protection: agreed for this lifetime, with the
++		 * one protected deauthentication, made while the key was at hand.
++		 */
++		bool join_mfp, join_mfp_deauth_ready;
++		u8 join_mfp_deauth[MT6797_JOIN_MFP_DEAUTH_BYTES];
++		unsigned int join_mfp_rx[2]; /* clear, protected */
++		u8 join_mfp_pn[6];
+ 		bool join_assoc_received;
+ 		u16 join_assoc_status, join_aid;
++		unsigned int join_comeback_ms; /* asked for with status 30 */
+ 		unsigned int join_submitted;
+ 		u8 join_ssid[32], join_ssid_bytes;
+ 		bool join_short_preamble, join_short_slot, join_bss_configured;
+@@ -782,6 +808,8 @@ struct mt6797_mac {
+  * frame per lifetime (0304).
+  */
+ #define MT6797_JOIN_ATTEMPTS 3
++/* An SAE exchange has two messages, and a third with an anti-clogging token. */
++#define MT6797_JOIN_SAE_ATTEMPTS 9
+ 
+ /* Transmit attempts per frame. Management and EAPOL take the vendor's retry
+  * limit, which a busy channel needs. Data stays at three: at the vendor's limit
+@@ -882,6 +910,7 @@ int mt6797_rx_reorder_expire_all(struct mt6797_mac *mac,
+ 
+ void mt6797_rx_reorder_drop(struct mt6797_mac *mac);
+ 
++int mt6797_mfp_rx(struct mt6797_mac *mac, size_t bytes, struct sk_buff_head *received);
+ int mt6797_ccmp_queue_rx(struct mt6797_mac *mac, size_t bytes,
+ 			 struct sk_buff_head *received);
+ 
+diff --git a/drivers/net/wireless/mediatek/mt6797/main.c b/drivers/net/wireless/mediatek/mt6797/main.c
+index 9db66be..b11d013 100644
+--- a/drivers/net/wireless/mediatek/mt6797/main.c
++++ b/drivers/net/wireless/mediatek/mt6797/main.c
+@@ -3,6 +3,7 @@
+  * operations, scan and regulatory configuration.
+  */
+ 
++#include <crypto/aes-ccm.h>
+ #include <linux/interrupt.h>
+ #include <linux/of.h>
+ #include <linux/of_irq.h>
+@@ -345,7 +346,11 @@ mt6797_scan_frame(const unsigned char *packet, size_t bytes,
+ 	return 0;
+ }
+ 
+-static const u32 mt6797_ccmp_ciphers[] = { WLAN_CIPHER_SUITE_CCMP };
++/* The firmware does CCMP on data; mac80211 checks and makes the rest. */
++static const u32 mt6797_ccmp_ciphers[] = {
++	WLAN_CIPHER_SUITE_CCMP,
++	WLAN_CIPHER_SUITE_AES_CMAC,
++};
+ 
+ int mt6797_mac_send(struct mt6797_mac *mac,
+ 		    enum mt6797_normal_config_kind kind,
+@@ -1535,7 +1540,8 @@ static void mt6797_mac_mgd_prepare_tx(struct ieee80211_hw *hw,
+ 		   ktime_get_ns() + 850 * NSEC_PER_MSEC <
+ 			min(mac->join_deadline, mac->join_grant_deadline) &&
+ 		   ((info->subtype == IEEE80211_STYPE_AUTH &&
+-		     !mac->join_authenticated && !mac->join_auth_received) ||
++		     (mac->join_sae ? !(mac->join_submitted & (BIT(0) | BIT(2))) :
++		      !mac->join_authenticated && !mac->join_auth_received)) ||
+ 		    ((info->subtype == IEEE80211_STYPE_ASSOC_REQ ||
+ 		      info->subtype == IEEE80211_STYPE_REASSOC_REQ) &&
+ 		     mac->join_authenticated && !mac->join_assoc_received));
+@@ -1573,6 +1579,20 @@ static void mt6797_mac_mgd_complete_tx(struct ieee80211_hw *hw,
+ 	mac->join_open = false;
+ 	mac->join_tx_allowed = 0;
+ 	spin_unlock_irqrestore(&mac->join_queue.lock, flags);
++	/* An access point that still knows us asks us to wait while it checks
++	 * whether we are there. mac80211 repeats the request in this lifetime.
++	 */
++	if (vif == mac->vif && !info->link_id && !info->success &&
++	    (info->subtype == IEEE80211_STYPE_ASSOC_REQ ||
++	     info->subtype == IEEE80211_STYPE_REASSOC_REQ) &&
++	    mac->join_assoc_received && mac->join_comeback_ms &&
++	    mac->join_assoc_attempts < MT6797_JOIN_ATTEMPTS &&
++	    ktime_get_ns() + (mac->join_comeback_ms + 2500ULL) * NSEC_PER_MSEC <
++	    min(mac->join_deadline, mac->join_grant_deadline)) {
++		mac->join_assoc_received = false;
++		mutex_unlock(&mac->mutex);
++		return;
++	}
+ 	if (!mac->join_cleanup_requested && !mac->join_cleanup_done &&
+ 	    vif == mac->vif && !info->link_id &&
+ 	    (info->subtype == IEEE80211_STYPE_ASSOC_REQ ||
+@@ -1887,6 +1907,60 @@ out:
+ 	return 0;
+ }
+ 
++/* Protection of management frames begins with the pairwise key. mac80211
++ * encrypts its own; the driver's one deauthentication is made here, so that
++ * no key is kept. Its packet number is far above any mac80211 will reach, so
++ * it is neither used twice nor behind an earlier frame's.
++ */
++static int mt6797_mac_mfp_start(struct mt6797_mac *mac, struct ieee80211_key_conf *key)
++{
++	u8 *f = mac->join_mfp_deauth, aad[22], nonce[13] = {0};
++	struct aes_ccm_key ccm;
++	unsigned long flags;
++	struct sk_buff *skb;
++	__le16 reason = cpu_to_le16(WLAN_REASON_DEAUTH_LEAVING);
++	int ret;
++
++	memset(f, 0, sizeof(mac->join_mfp_deauth));
++	put_unaligned_le16(IEEE80211_STYPE_DEAUTH | IEEE80211_FCTL_PROTECTED, f);
++	ether_addr_copy(f + 4, mac->join_ap);
++	ether_addr_copy(f + 10, mac->hw->wiphy->perm_addr);
++	ether_addr_copy(f + 16, mac->join_ap);
++	f[27] = 0x20 | key->keyidx << 6; /* extended IV */
++	f[31] = 0x80; /* the packet number's top byte; the others are 0 */
++	memcpy(aad, f, 2);
++	memcpy(aad + 2, f + 4, 18);
++	memset(aad + 20, 0, 2);
++	nonce[0] = 0x10; /* a management frame */
++	memcpy(nonce + 1, f + 10, ETH_ALEN);
++	nonce[7] = 0x80;
++	ret = aes_ccm_preparekey(&ccm, key->key, key->keylen, 8);
++	if (!ret)
++		ret = aes_ccm_encrypt(f + 32, (const u8 *)&reason, 2, f + 34,
++				      aad, sizeof(aad), nonce, sizeof(nonce), &ccm);
++	memzero_explicit(&ccm, sizeof(ccm));
++	if (ret)
++		return ret;
++	/* The deauthentication reserved since the association takes this form,
++	 * with its own sequence number.
++	 */
++	spin_lock_irqsave(&mac->join_queue.lock, flags);
++	skb = mac->join_internal;
++	if (skb && skb != mac->join_inflight && skb->len == 26) {
++		memcpy(f + 22, skb->data + 22, 2);
++		skb_put(skb, MT6797_JOIN_MFP_DEAUTH_BYTES - 26);
++		memcpy(skb->data, f, MT6797_JOIN_MFP_DEAUTH_BYTES);
++		mac->join_queue_bytes += MT6797_JOIN_MFP_DEAUTH_BYTES - 26;
++	}
++	spin_unlock_irqrestore(&mac->join_queue.lock, flags);
++	key->flags |= IEEE80211_KEY_FLAG_SW_MGMT_TX;
++	mac->join_mfp_deauth_ready = true;
++	mac->join_mfp = true;
++	dev_info(wiphy_dev(mac->hw->wiphy),
++		 "one-shot WLAN management frames protected: sae=%u\n", mac->join_sae);
++	return 0;
++}
++
+ static int mt6797_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 			      struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+ 			      struct ieee80211_key_conf *key)
+@@ -1912,8 +1986,9 @@ static int mt6797_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		return mt6797_ccmp_disable_key(mac);
+ 	}
+ 
+-	if (cmd == DISABLE_KEY)
+-		return 0;
++	/* The key of broadcast management frames stays with mac80211. */
++	if (key->cipher == WLAN_CIPHER_SUITE_AES_CMAC)
++		return 1;
+ 	mutex_lock(&mac->mutex);
+ 	if (!mac->ccmp_pm_connected) {
+ 		ret = -EOPNOTSUPP;
+@@ -2048,6 +2123,11 @@ static int mt6797_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		mac->ccmp_rx.seeded = true;
+ 		mac->ccmp_rx.active = true;
+ 		rcu_assign_pointer(mac->ccmp_sta, sta);
++		if (sta->mfp) {
++			ret = mt6797_mac_mfp_start(mac, key);
++			if (ret)
++				goto failed;
++		}
+ 		key->hw_key_idx = 1;
+ 		spin_lock_irqsave(&mac->join_queue.lock, flags);
+ 		mac->ccmp_ptk = key;
+@@ -2566,6 +2646,23 @@ static void mt6797_mac_tx(struct ieee80211_hw *hw,
+ 		if (accepted)
+ 			return;
+ 	}
++	/* An SA query, encrypted by mac80211. */
++	if (skb->len >= 42 && skb->len <= 256 && READ_ONCE(mac->join_mfp) &&
++	    !skb_copy_bits(skb, 0, header, 24) && mt6797_join_le16(header) == 0x40d0 &&
++	    ether_addr_equal(header + 4, mac->join_ap)) {
++		spin_lock_irqsave(&mac->join_queue.lock, flags);
++		if (mac->join_open && mac->join_data_phase && !mac->join_data_ended &&
++		    !mac->join_deauth_done &&
++		    skb_queue_len(&mac->join_queue) < MT6797_JOIN_DATA_TX_QUEUE) {
++			mac->join_queue_bytes += skb->len;
++			__skb_queue_head(&mac->join_queue, skb);
++			schedule_delayed_work(&mac->join_work, 0);
++			accepted = true;
++		}
++		spin_unlock_irqrestore(&mac->join_queue.lock, flags);
++		if (accepted)
++			return;
++	}
+ 	if (skb->len >= 24 && skb->len <= 2304 &&
+ 	    !skb_copy_bits(skb, 0, header, 24)) {
+ 		fc = mt6797_join_le16(header);
+@@ -2887,6 +2984,7 @@ static int mt6797_mac_register(struct device *dev, struct mt6797_hif *hif,
+ 	hw->wiphy->n_cipher_suites = ARRAY_SIZE(mt6797_ccmp_ciphers);
+ 	ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
+ 	ieee80211_hw_set(hw, SW_CRYPTO_CONTROL);
++	ieee80211_hw_set(hw, MFP_CAPABLE);
+ 	/* This bounded lane requires PM connection credit before keys and
+ 	 * reports an unusable live lifetime through connection_loss.
+ 	 * Normal profiles do not advertise this experimental ownership.
+diff --git a/drivers/net/wireless/mediatek/mt6797/mcu.h b/drivers/net/wireless/mediatek/mt6797/mcu.h
+index dd8ab5f..35f627c 100644
+--- a/drivers/net/wireless/mediatek/mt6797/mcu.h
++++ b/drivers/net/wireless/mediatek/mt6797/mcu.h
+@@ -676,11 +676,14 @@ mt6797_join_tx_descriptor(const unsigned char *frame, size_t bytes,
+ 	    !attempt_count || attempt_count > 30)
+ 		return false;
+ 	fc = mt6797_join_le16(frame);
+-	if (fc & 0xff0f)
+-		return false; /* Native unprotected management; no flags/version/type. */
++	if (fc & 0xbf0f)
++		return false; /* Native management; no other flags/version/type. */
+ 	subtype = (fc >> 4) & 15;
+ 	minimum = subtype == 11 ? 30 : subtype == 0 ? 28 : subtype == 2 ? 34 :
+ 		  subtype == 12 ? 26 : 0;
++	/* Encrypted by the host: CCMP header, at least two bytes, and MIC. */
++	if (fc & 0x4000)
++		minimum = subtype == 12 || subtype == 13 ? 42 : 0;
+ 	if (!minimum || bytes < minimum || (frame[22] & 15))
+ 		return false;
+ 	sequence = mt6797_join_le16(frame + 22) >> 4;
+-- 
+2.47.3
+
