@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Sun, 27 Dec 2026 19:39:21 -0500
+Subject: [PATCH 1064/1064] arm64: dts: mediatek: gemini-station: describe the
+ SSD2092's touch
+
+The Geminis with an SSD2092 panel have its touch controller at 0x53 in place of
+the NT36772 at 0x62, on the same interrupt line. The reset line is GPIO68 in the
+vendor's pin states. The bsg100 and hzykiss projects both measured the sensor
+turned by 180 degrees against the picture, as the NT36772 is.
+
+The NT36772's edge rises and this one's falls. The first type given to an
+interrupt is kept, and another one cannot be mapped after it, so this node gives
+none: whichever driver is tried first, the right one still gets its interrupt.
+---
+ .../mediatek/mt6797-gemini-pda-station.dts    | 23 ++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6797-gemini-pda-station.dts b/arch/arm64/boot/dts/mediatek/mt6797-gemini-pda-station.dts
+index 28b745e..20a65f9 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6797-gemini-pda-station.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6797-gemini-pda-station.dts
+@@ -411,6 +411,27 @@
+ 		touchscreen-inverted-x;
+ 		touchscreen-inverted-y;
+ 	};
++
++	/*
++	 * The controller of the Geminis with an SSD2092 panel. A Gemini has one of the
++	 * two, on the same interrupt line but with the other edge, so this node leaves
++	 * the edge to its driver: the first type given to a line is the only one that
++	 * can be mapped. The loader leaves this controller in reset, and its rails on.
++	 */
++	touchscreen@53 {
++		compatible = "solomon,ssd2092-ts";
++		reg = <0x53>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&touchscreen_pins>;
++		interrupt-parent = <&pio>;
++		interrupts = <8 IRQ_TYPE_NONE>;
++		reset-gpios = <&pio 68 GPIO_ACTIVE_LOW>;
++		panel = <&panel>;
++		touchscreen-size-x = <1080>;
++		touchscreen-size-y = <2160>;
++		touchscreen-inverted-x;
++		touchscreen-inverted-y;
++	};
+ };
+ 
+ /*
+@@ -538,7 +559,7 @@
+ 	/delete-property/ power-domains;
+ 	status = "okay";
+ 
+-	panel@0 {
++	panel: panel@0 {
+ 		compatible = "planet,gemini-pda-nt36672";
+ 		reg = <0>;
+ 		/*
