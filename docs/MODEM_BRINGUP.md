@@ -50,14 +50,17 @@ This repository does not include, and must never include:
 ## End-user flow in PDALinux
 
 1. Install the PDALinux release image on a Gemini 4G (X25) as usual.
-2. On boot, `gemini-modem-calibration.service` reads the unit's stock `nvdata`,
+2. When mobile data goes on, or on boot where it was left on, `gemini-modem-calibration.service`
+   reads the unit's stock `nvdata`,
    `protect1` and `protect2` partitions **read-only** (`ro,noload`), copies the
    contents of their `md/` directories into size-limited tmpfs (`md/NVRAM/...`
    becomes drive-root `Z:/NVRAM/...`) and registers them through
    `/dev/mt6797-md1-fs-provider`. Registration starts the modem once. It is
    attempted at most once per boot and never retries in the same boot.
    Status is written to `/run/gemini/modem-status` and the journal. Calibration
-   contents and tree digests are not logged.
+   contents and tree digests are not logged. With mobile data off the modem is not started, so the
+   Gemini keeps deep sleep and SODI. Nothing can stop it once started: after "off" it runs on without
+   its radio until a restart.
 3. Switch mobile data on from its icon in the bar, or with `gemini modem connect`. Each time, the SIM is read
    and connected with the settings that fit it. The
    [gemini-pda-arch README](https://github.com/ixoo/gemini-pda-arch#gemini-4g-x25-modem) has the details.
@@ -107,13 +110,15 @@ otherwise `/etc/resolv.conf`).
 
 ## Scope and what is open
 
-- In scope: LTE data with a single APN, IPv4 with IPv6 best effort. Out of scope: voice, SMS, eSIM, CDMA (MD3),
+- In scope: LTE data with a single APN, IPv4 with IPv6 best effort. `wwan0` takes its IPv6 address and route
+  from the network's router advertisements; Linux gives that route the same metric as Wi-Fi's (1024), so
+  gemini-pda-arch turns IPv6 on `wwan0` on only while nothing else is connected. Out of scope: voice, SMS, eSIM, CDMA (MD3),
   a SIM PIN, roaming and multiple APNs.
 - Not tested: Linux 7.4, a Wi-Fi-only unit with this kernel, a completed s2idle on battery, other operators.
 - The modem's device tree nodes need bindings for `dtbs_check`.
 - Everything is built in, because the start code and the driver can't be modules yet.
-- The watchdog no longer raises an interrupt before it resets (1087): the modem refuses to start while it does.
-  A hang then resets the Gemini after about 31 s, without an early warning, on Wi-Fi-only units too.
+- The watchdog has no interrupt before it resets (1087): the modem refuses to start while it has one. A hang then
+  resets the Gemini after about 31 s. Released images were like that already: their device tree deletes the interrupt.
 - While the modem is on, `mt6797-spm-sleep` refuses SODI, the deep idle state, so it costs battery.
 - What raises the PMIC's over-current flag on the transmit supply (1103) is not known.
 
