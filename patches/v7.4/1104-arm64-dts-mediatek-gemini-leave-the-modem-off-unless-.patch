@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Mon, 28 Dec 2026 16:45:00 -0500
+Subject: [PATCH] arm64: dts: mediatek: gemini: leave the modem off unless
+ the boot image turns it on
+
+The Wi-Fi-only and the 4G Gemini share this device tree, and their
+bootloader hands over the same thing: on a Wi-Fi-only unit,
+ccci,modem_info_v2 in /chosen reports MD1 loaded (flags 5) without an
+error, as on a Gemini 4G. Nothing the kernel sees tells them apart.
+
+So the modem's nodes and its shared-memory reservation are disabled
+here, and no MD1 driver binds. A Gemini 4G's boot image turns them on.
+The calibration device, /dev/mt6797-md1-fs-provider, is created only
+when the cold owner's node is enabled, so userspace finds no modem on
+any other Gemini.
+
+---
+ .../boot/dts/mediatek/mt6797-gemini-pda.dts   | 21 +++++++++++++------
+ drivers/soc/mediatek/mt6797-md1-fs-provider.c |  9 ++++++++
+ 2 files changed, 24 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6797-gemini-pda.dts b/arch/arm64/boot/dts/mediatek/mt6797-gemini-pda.dts
+index 1e5c1f1a7..c4c42038a 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6797-gemini-pda.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6797-gemini-pda.dts
+@@ -260,6 +260,9 @@ md1_shared_memory: reserve-memory-ccci_share {
+ 			size = <0 0x600000>;
+ 			alignment = <0 0x4000000>;
+ 			alloc-ranges = <0 0x40000000 0 0x50000000>;
++
++			/* Only a Gemini 4G's boot image turns it on, with the modem. */
++			status = "disabled";
+ 		};
+ 
+ 		consys_reserved: consys-reserve-memory {
+@@ -287,11 +290,17 @@ reserve-memory-scp_share {
+ 		};
+ 	};
+ 
++	/*
++	 * The modem's nodes are disabled: the Wi-Fi-only and the 4G model share
++	 * this tree and the same bootloader hand-off, so nothing here can tell
++	 * them apart. A Gemini 4G's boot image turns these nodes and
++	 * reserve-memory-ccci_share on; every other Gemini never binds them.
++	 */
+ 	md1_lk_handoff_probe: modem-lk-handoff-probe {
+ 		compatible = "mediatek,mt6797-md1-lk-handoff-probe";
+ 		mediatek,experimental-md1-lk-handoff-probe;
+ 		mediatek,stage-lk-handoff-read-only;
+-		status = "okay";
++		status = "disabled";
+ 	};
+ 
+ 	md1_boot_status_observe: modem-boot-status@10201300 {
+@@ -303,7 +312,7 @@ md1_boot_status_observe: modem-boot-status@10201300 {
+ 		mediatek,spm = <&scpsys>;
+ 		mediatek,infracfg = <&infrasys>;
+ 		mediatek,experimental-md1-boot-status;
+-		status = "okay";
++		status = "disabled";
+ 	};
+ 
+ 	md1_remap_observe: modem-remap-observe@10001000 {
+@@ -312,13 +321,13 @@ md1_remap_observe: modem-remap-observe@10001000 {
+ 		reg-names = "infracfg-ao";
+ 		mediatek,experimental-md1-remap-observe;
+ 		mediatek,stage-lk-remap-observe-read-only;
+-		status = "okay";
++		status = "disabled";
+ 	};
+ 
+ 	md1_emi_mpu: modem-emi-mpu {
+ 		compatible = "mediatek,mt6797-md1-emi-mpu";
+ 		mediatek,experimental-md1-emi-mpu;
+-		status = "okay";
++		status = "disabled";
+ 	};
+ 
+ 	md1_cold_owner: modem-cold-owner@10001000 {
+@@ -357,7 +366,7 @@ md1_cold_owner: modem-cold-owner@10001000 {
+ 		mediatek,spm = <&scpsys>;
+ 		mediatek,emi-mpu = <&md1_emi_mpu>;
+ 		mediatek,stage-md1-boot-vector-release;
+-		status = "okay";
++		status = "disabled";
+ 	};
+ 
+ 	md1_ccci: modem@10014000 {
+@@ -378,7 +387,7 @@ md1_ccci: modem@10014000 {
+ 		interrupt-names = "cldma", "ap-ccif", "md-wdt";
+ 		memory-region = <&md1_shared_memory>;
+ 		memory-region-names = "md-shared";
+-		status = "okay";
++		status = "disabled";
+ 
+ 		rf-clock {
+ 			/* Compiled Gemian board config; vendor 0.9mA override. */
+diff --git a/drivers/soc/mediatek/mt6797-md1-fs-provider.c b/drivers/soc/mediatek/mt6797-md1-fs-provider.c
+index a1e7a6726..b186b212a 100644
+--- a/drivers/soc/mediatek/mt6797-md1-fs-provider.c
++++ b/drivers/soc/mediatek/mt6797-md1-fs-provider.c
+@@ -1798,6 +1798,15 @@ static struct miscdevice mt6797_fs_device = {
+ 
+ static int __init mt6797_fs_init(void)
+ {
++	struct device_node *owner;
++	bool modem;
++
++	/* No modem, so no calibration to register: userspace finds no device. */
++	owner = of_find_compatible_node(NULL, NULL, "mediatek,mt6797-md1-cold-owner");
++	modem = owner && of_device_is_available(owner);
++	of_node_put(owner);
++	if (!modem)
++		return 0;
+ 	return misc_register(&mt6797_fs_device);
+ }
+ device_initcall(mt6797_fs_init);
+-- 
+2.43.0
