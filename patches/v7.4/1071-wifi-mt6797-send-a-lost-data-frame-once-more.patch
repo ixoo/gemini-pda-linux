@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:54:57 +0100
+Subject: [PATCH] wifi: mt6797: send a lost data frame once more
+
+With one rate and three attempts, 5 to 20 % of pings were lost at low
+traffic while the rate control tried rates, and nothing made up for them.
+
+Send a frame its rate lost once more, at 6 Mbit/s, and report the failure
+to the rate control in a copy. Ask for a report of a frame that is alone
+on the air, since only a report tells that it was lost. Falling back to 6
+Mbit/s for eight frames now takes a failure at that rate. In the same test
+the loss then was 0 to 2 %.
+
+Signed-off-by: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+---
+ drivers/net/wireless/mediatek/mt6797/data.c     |  3 +-
+ drivers/net/wireless/mediatek/mt6797/join.c     | 51 +++++++++++++++++++++--
+ drivers/net/wireless/mediatek/mt6797/mac-priv.h |  1 +
+ 3 files changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/data.c b/drivers/net/wireless/mediatek/mt6797/data.c
+index 81f62fb..f78cd10 100644
+--- a/drivers/net/wireless/mediatek/mt6797/data.c
++++ b/drivers/net/wireless/mediatek/mt6797/data.c
+@@ -1847,7 +1847,8 @@ mt6797_mac_tx_rate(struct mt6797_mac *mac, struct sk_buff *skb,
+ 
+ 	if (!mt6797_mac_data_minstrel(mac))
+ 		goto fixed;
+-	if (mac->tx_sturdy || mt6797_mac_tx_essential(skb)) {
++	/* A negative index is a frame sent again after its own rate failed. */
++	if (mac->tx_sturdy || rate->idx < 0 || mt6797_mac_tx_essential(skb)) {
+ 		if (mac->tx_sturdy)
+ 			mac->tx_sturdy--;
+ 		/* Not the rate control's choice, so it learns nothing from it. */
+diff --git a/drivers/net/wireless/mediatek/mt6797/join.c b/drivers/net/wireless/mediatek/mt6797/join.c
+index 049cc92..d5384c5 100644
+--- a/drivers/net/wireless/mediatek/mt6797/join.c
++++ b/drivers/net/wireless/mediatek/mt6797/join.c
+@@ -733,6 +733,7 @@ static void mt6797_mac_join_rearm(struct mt6797_mac *mac)
+ 	mac->join_data_tx_queued = 0;
+ 	mac->join_data_tx_done = 0;
+ 	mac->join_data_tx_failed = 0;
++	mac->join_data_tx_resent = 0;
+ 	mac->join_data_tx_failures_in_row = 0;
+ 	mac->join_data_expired = 0;
+ 	mac->join_data_tx_ok_ns = 0;
+@@ -1755,11 +1756,11 @@ void mt6797_mac_join_end_data(struct mt6797_mac *mac, const char *reason)
+ 	mac->join_deadline = min(mac->join_deadline, teardown_end);
+ 	mac->join_hold_until = ktime_get_ns();
+ 	dev_info(wiphy_dev(mac->hw->wiphy),
+-		 "one-shot WLAN join data phase end: reason=%s elapsed_ms=%llu rx_delivered=%u tx_queued=%u tx_done=%u tx_failed=%u tx_probe_failed=%u tx_credits=%u\n",
++		 "one-shot WLAN join data phase end: reason=%s elapsed_ms=%llu rx_delivered=%u tx_queued=%u tx_done=%u tx_failed=%u tx_probe_failed=%u tx_resent=%u tx_credits=%u\n",
+ 		 reason, (ktime_get_ns() - mac->join_data_started) / NSEC_PER_MSEC,
+ 		 mac->ccmp_rx_delivered,
+ 		 mac->join_data_tx_queued, mac->join_data_tx_done, mac->join_data_tx_failed,
+-		 mac->join_data_tx_probe_failed, mac->join_data_credits);
++		 mac->join_data_tx_probe_failed, mac->join_data_tx_resent, mac->join_data_credits);
+ 	dev_info(wiphy_dev(mac->hw->wiphy),
+ 		 "one-shot WLAN join data backpressure: stops=%u wakes=%u dropped_full=%u stopped=%u high_water=%u bound=%u\n",
+ 		 mac->tx_queue_stops, mac->tx_queue_wakes, mac->tx_dropped_full,
+@@ -1982,7 +1983,6 @@ static void mt6797_mac_data_tx_failure(struct mt6797_mac *mac)
+ {
+ 	u64 now = ktime_get_ns();
+ 
+-	mac->tx_sturdy = MT6797_TX_STURDY_FRAMES;
+ 	if (!mac->join_data_tx_ok_ns)
+ 		mac->join_data_tx_ok_ns = now;
+ 	if (++mac->join_data_tx_failures_in_row >= MT6797_JOIN_DATA_TX_FAILURES &&
+@@ -1990,6 +1990,40 @@ static void mt6797_mac_data_tx_failure(struct mt6797_mac *mac)
+ 		mt6797_mac_join_end_data(mac, "txfail");
+ }
+ 
++/* A data frame its rate lost goes again, once, at the sturdy rate, ahead of
++ * the queue. Its failure is still the rate control's to learn, so the caller
++ * reports the copy returned here in its place; NULL when it does not go again.
++ * Mutex held, before the frame's status is written over its transmit control.
++ */
++static struct sk_buff *mt6797_mac_data_resend(struct mt6797_mac *mac, struct sk_buff *skb)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct sk_buff *copy;
++	unsigned long flags;
++
++	if (info->control.rates[0].idx < 0) {
++		/* The sturdy rate itself failed: the link is weak. */
++		mac->tx_sturdy = MT6797_TX_STURDY_FRAMES;
++		return NULL;
++	}
++	if (!mac->join_data_minstrel || !mac->join_data_phase || mac->join_data_ended)
++		return NULL;
++	copy = skb_copy(skb, GFP_KERNEL);
++	if (!copy)
++		return NULL;
++	/* A socket waiting for this frame's status gets it from the resend. */
++	IEEE80211_SKB_CB(copy)->status_data = 0;
++	IEEE80211_SKB_CB(copy)->status_data_idr = 0;
++	info->flags &= ~IEEE80211_TX_CTL_RATE_CTRL_PROBE;
++	info->control.rates[0].idx = -1;
++	spin_lock_irqsave(&mac->join_queue.lock, flags);
++	__skb_queue_head(&mac->join_queue, skb);
++	mac->join_queue_bytes += skb->len;
++	spin_unlock_irqrestore(&mac->join_queue.lock, flags);
++	mac->join_data_tx_resent++;
++	return copy;
++}
++
+ /* Count one data frame's completion; enough failures in a row end the data
+  * phase, but a probe of another rate failing says nothing about the link.
+  */
+@@ -2410,6 +2444,11 @@ select_more:
+ 					 * slot until the report names its rate and completion.
+ 					 */
+ 					sample = ++mac->tx_sample_counter >= 64;
++					/* Alone on the air, a loss is not made up by
++					 * later frames: hear of it and send it again.
++					 */
++					if (!mac->data_slots.count)
++						sample = true;
+ 					if (per_frame && ktime_get_ns() - mac->tx_report_ns >=
+ 					    MT6797_TX_REPORT_INTERVAL_NS)
+ 						sample = true;
+@@ -2694,6 +2733,12 @@ submitted:
+ 					mac->join_deauth_status = result.status;
+ 				}
+ 				complete_all(&mac->join_frame_done);
++				if (!ack && mac->join_inflight_data) {
++					skb = mt6797_mac_data_resend(mac, completed);
++					if (skb)
++						completed = skb;
++					skb = NULL;
++				}
+ 				ieee80211_tx_info_clear_status(IEEE80211_SKB_CB(completed));
+ 				IEEE80211_SKB_CB(completed)->flags &= ~IEEE80211_TX_STAT_ACK;
+ 				if (ack)
+diff --git a/drivers/net/wireless/mediatek/mt6797/mac-priv.h b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+index 24c87dd..8960365 100644
+--- a/drivers/net/wireless/mediatek/mt6797/mac-priv.h
++++ b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+@@ -615,6 +615,7 @@ struct mt6797_mac {
+ 		u8 join_sco;
+ 		/* This lifetime's data at mac80211's rate control choice. */
+ 		bool join_data_minstrel;
++		unsigned int join_data_tx_resent;
+ 		unsigned int tx_sturdy; /* data frames still to go at 6 Mbit/s */
+ 		bool join_scan_ready, join_peer_used, join_peer_ready;
+ 		bool join_auth_received, join_auth_ok, join_authenticated;
+-- 
+2.47.3
+
