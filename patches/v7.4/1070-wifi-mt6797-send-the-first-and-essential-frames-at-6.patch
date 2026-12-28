@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:54:57 +0100
+Subject: [PATCH] wifi: mt6797: send the first and essential frames at 6 Mbit/s
+
+Data goes at one rate with three attempts. On a weak link the rate control
+has to learn a rate first, and until then nearly everything is lost, a
+DHCP request first of all: at -74 dBm the login worked and no data did.
+
+Send eight frames at 6 Mbit/s with 30 attempts when a link starts and
+after a failure, and ARP and DHCP always.
+
+Signed-off-by: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+---
+ drivers/net/wireless/mediatek/mt6797/data.c     | 30 +++++++++++++++++++++++
+ drivers/net/wireless/mediatek/mt6797/join.c     |  6 ++++-
+ drivers/net/wireless/mediatek/mt6797/mac-priv.h |  8 ++++++
+ 3 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/data.c b/drivers/net/wireless/mediatek/mt6797/data.c
+index 5e4b743..81f62fb 100644
+--- a/drivers/net/wireless/mediatek/mt6797/data.c
++++ b/drivers/net/wireless/mediatek/mt6797/data.c
+@@ -1805,6 +1805,27 @@ static bool __maybe_unused mt6797_mac_data_minstrel(const struct mt6797_mac *mac
+ 	return mac->join_data_minstrel;
+ }
+ 
++/* An ARP or IPv4 DHCP frame, by its SNAP type and ports. */
++static bool mt6797_mac_tx_essential(const struct sk_buff *skb)
++{
++	unsigned int hl = MT6797_JOIN_TX_HDRLEN(get_unaligned_le16(skb->data)) + 6, ihl, port;
++	const u8 *p = skb->data + hl;
++
++	if (skb_headlen(skb) < hl + 2)
++		return false;
++	if (get_unaligned_be16(p) == ETH_P_ARP)
++		return true;
++	if (get_unaligned_be16(p) != ETH_P_IP || skb_headlen(skb) < hl + 2 + 20)
++		return false;
++	p += 2;
++	ihl = (p[0] & 15) * 4;
++	if (ihl < 20 || p[9] != IPPROTO_UDP || get_unaligned_be16(p + 6) & 0x1fff ||
++	    skb_headlen(skb) < hl + 2 + ihl + 4)
++		return false;
++	port = get_unaligned_be16(p + ihl + 2);
++	return port == 67 || port == 68;
++}
++
+ /* One ordinary data frame's rate: mac80211's first choice in a rate control
+  * lifetime, as the descriptor carries it; 40 MHz only on the HT40 join, so
+  * a stray width flag cannot put wide frames on a 20 MHz association.
+@@ -1826,6 +1847,15 @@ mt6797_mac_tx_rate(struct mt6797_mac *mac, struct sk_buff *skb,
+ 
+ 	if (!mt6797_mac_data_minstrel(mac))
+ 		goto fixed;
++	if (mac->tx_sturdy || mt6797_mac_tx_essential(skb)) {
++		if (mac->tx_sturdy)
++			mac->tx_sturdy--;
++		/* Not the rate control's choice, so it learns nothing from it. */
++		info->flags &= ~IEEE80211_TX_CTL_RATE_CTRL_PROBE;
++		rate->idx = -1;
++		*r = (struct mt6797_tx_rate){ .code = MT6797_TX_STURDY_CODE };
++		return r;
++	}
+ 	mac->tx_probe_gap++;
+ 	if (!(info->flags & IEEE80211_TX_CTL_RATE_CTRL_PROBE)) {
+ 		mac->tx_rate_settled = *rate;
+diff --git a/drivers/net/wireless/mediatek/mt6797/join.c b/drivers/net/wireless/mediatek/mt6797/join.c
+index 9f384e1..049cc92 100644
+--- a/drivers/net/wireless/mediatek/mt6797/join.c
++++ b/drivers/net/wireless/mediatek/mt6797/join.c
+@@ -1831,6 +1831,7 @@ int mt6797_mac_join_release_channel(struct mt6797_mac *mac)
+ 	grant_end = mac->join_grant_deadline - (u64)MT6797_JOIN_GRANT_TAIL_MS * NSEC_PER_MSEC;
+ 	mac->join_data_phase = true;
+ 	mac->join_data_ended = false;
++	mac->tx_sturdy = MT6797_TX_STURDY_FRAMES;
+ 	mac->join_data_started = now;
+ 	/* Only this comparison separates connected data from join privilege.
+ 	 * Keep the same data budget and teardown margin; release before the old
+@@ -1981,6 +1982,7 @@ static void mt6797_mac_data_tx_failure(struct mt6797_mac *mac)
+ {
+ 	u64 now = ktime_get_ns();
+ 
++	mac->tx_sturdy = MT6797_TX_STURDY_FRAMES;
+ 	if (!mac->join_data_tx_ok_ns)
+ 		mac->join_data_tx_ok_ns = now;
+ 	if (++mac->join_data_tx_failures_in_row >= MT6797_JOIN_DATA_TX_FAILURES &&
+@@ -2436,7 +2438,9 @@ select_more:
+ 									  eth_bytes, 1,
+ 									  sample ? mac->join_pid : 0,
+ 									  sample, native,
+-									  500, MT6797_TX_ATTEMPTS_DATA,
++									  500, per_frame &&
++									  IEEE80211_SKB_CB(skb)->control.rates[0].idx < 0 ?
++									  MT6797_TX_ATTEMPTS : MT6797_TX_ATTEMPTS_DATA,
+ 									  per_frame,
+ 									  deadline);
+ 					if (ret)
+diff --git a/drivers/net/wireless/mediatek/mt6797/mac-priv.h b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+index 02654ff..24c87dd 100644
+--- a/drivers/net/wireless/mediatek/mt6797/mac-priv.h
++++ b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+@@ -615,6 +615,7 @@ struct mt6797_mac {
+ 		u8 join_sco;
+ 		/* This lifetime's data at mac80211's rate control choice. */
+ 		bool join_data_minstrel;
++		unsigned int tx_sturdy; /* data frames still to go at 6 Mbit/s */
+ 		bool join_scan_ready, join_peer_used, join_peer_ready;
+ 		bool join_auth_received, join_auth_ok, join_authenticated;
+ 		bool join_assoc_received;
+@@ -785,6 +786,13 @@ struct mt6797_mac {
+  */
+ #define MT6797_TX_ATTEMPTS 30U
+ #define MT6797_TX_ATTEMPTS_DATA 3U
++/* One rate per frame and three attempts lose every frame on a weak link until
++ * the rate control has learnt it, a DHCP request first of all. So this many
++ * frames go at 6 Mbit/s, with the full attempts, as a link starts and after a
++ * failure. ARP and DHCP always do.
++ */
++#define MT6797_TX_STURDY_FRAMES 8U
++#define MT6797_TX_STURDY_CODE 0x4bU
+ 
+ /* A current, owned monitor notification is a normal connection loss, not a
+  * malformed transport event. End traffic and queue standard core teardown;
+-- 
+2.47.3
+

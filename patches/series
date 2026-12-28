@@ -1077,3 +1077,4 @@ v7.4/1066-wifi-mt6797-install-a-renewed-group-key-on-the-live-.patch
 v7.4/1067-wifi-mt6797-send-handshake-frames-with-ToDS-set.patch
 v7.4/1068-wifi-mt6797-carry-data-on-networks-without-encryptio.patch
 v7.4/1069-wifi-mt6797-end-a-refused-scan-as-aborted.patch
+v7.4/1070-wifi-mt6797-send-the-first-and-essential-frames-at-6.patch
