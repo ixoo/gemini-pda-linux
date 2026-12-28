@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:54:57 +0100
+Subject: [PATCH] wifi: mt6797: renew a group key soon after the join
+
+The renewal needs the join's channel privilege to be returned, which
+happens about 6.4 s after the join. A renewal before that failed with
+-ENOLINK and ended the link.
+
+Return the privilege as soon as a renewal asks for it, though not in the
+first half second of data. Seven renewals within 0.3 to 5 s of the join
+then all succeeded.
+
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+---
+ drivers/net/wireless/mediatek/mt6797/main.c | 27 ++++++++++++++++++++++++---
+ 1 file changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/main.c b/drivers/net/wireless/mediatek/mt6797/main.c
+index 1601263..edc7cdb 100644
+--- a/drivers/net/wireless/mediatek/mt6797/main.c
++++ b/drivers/net/wireless/mediatek/mt6797/main.c
+@@ -1757,6 +1757,7 @@ static int mt6797_mac_renew_group(struct ieee80211_hw *hw, struct ieee80211_key_
+ 	struct mt6797_mac *mac = hw->priv;
+ 	unsigned long flags;
+ 	unsigned int tid;
++	bool early;
+ 	u64 end;
+ 	int ret;
+ 
+@@ -1766,8 +1767,28 @@ static int mt6797_mac_renew_group(struct ieee80211_hw *hw, struct ieee80211_key_
+ 		ieee80211_get_key_rx_seq(key, tid, &seed[tid]);
+ 	mutex_unlock(&mac->ccmp_receive_mutex);
+ 	mutex_lock(&mac->mutex);
+-	end = ktime_get_ns() + 500 * NSEC_PER_MSEC;
++	/* An access point can renew the key seconds after the join, while the join's
++	 * channel privilege is still held. Return it now rather than at its end,
++	 * but not before the first half second of data; the worker does it.
++	 */
++	early = mac->join_data_phase && !mac->join_data_ended && !mac->join_channel_released;
++	if (early)
++		mac->ccmp_channel_release_at =
++			min_t(u64, mac->ccmp_channel_release_at,
++			      mac->join_data_started + 500 * NSEC_PER_MSEC);
++	end = ktime_get_ns() + (early ? 1500 : 500) * NSEC_PER_MSEC;
+ 	for (;;) {
++		if (mac->join_data_phase && !mac->join_data_ended &&
++		    !mac->join_channel_released && !mac->closing && !mac->first_error) {
++			ret = -ETIMEDOUT;
++			if (ktime_get_ns() >= end)
++				goto out;
++			mod_delayed_work(system_wq, &mac->join_work, 0);
++			mutex_unlock(&mac->mutex);
++			usleep_range(5000, 6000);
++			mutex_lock(&mac->mutex);
++			continue;
++		}
+ 		ret = -ENOLINK;
+ 		if (!mt6797_mac_join_ps_ready(mac) || mac->ccmp_closed || !mac->ccmp_gtk ||
+ 		    mac->join_key_group != 1)
+@@ -1829,8 +1850,8 @@ static int mt6797_mac_renew_group(struct ieee80211_hw *hw, struct ieee80211_key_
+ 	ret = 0;
+ out:
+ 	dev_info(wiphy_dev(hw->wiphy),
+-		 "one-shot WLAN group key renewal: id=%u n=%u sequence=%u status=%d\n",
+-		 key->keyidx, mac->join_group_renewals, mac->sequence, ret);
++		 "one-shot WLAN group key renewal: id=%u n=%u sequence=%u early=%u status=%d\n",
++		 key->keyidx, mac->join_group_renewals, mac->sequence, early, ret);
+ 	if (ret && mac->join_data_phase && !mac->join_data_ended) {
+ 		mt6797_mac_join_end_data(mac, "rekey");
+ 		schedule_delayed_work(&mac->join_work, 0);
+-- 
+2.47.3
+

@@ -1066,3 +1066,4 @@ v7.4/1068-wifi-mt6797-carry-data-on-networks-without-encryptio.patch
 v7.4/1069-wifi-mt6797-end-a-refused-scan-as-aborted.patch
 v7.4/1070-wifi-mt6797-send-the-first-and-essential-frames-at-6.patch
 v7.4/1071-wifi-mt6797-send-a-lost-data-frame-once-more.patch
+v7.4/1072-wifi-mt6797-renew-a-group-key-soon-after-the-join.patch
