@@ -1059,3 +1059,4 @@ v7.4/1061-drm-mediatek-dsi-set-the-lanes-up-again-after-a-time.patch
 v7.4/1062-drm-panel-nt36672e-drive-the-Gemini-s-SSD2092-panel-.patch
 v7.4/1063-Input-solomon-ssd2092-add-the-touch-of-the-Gemini-s-.patch
 v7.4/1064-arm64-dts-mediatek-gemini-station-describe-the-SSD20.patch
+v7.4/1065-wifi-mt6797-accept-2.4-GHz-networks-without-802.11b-.patch
