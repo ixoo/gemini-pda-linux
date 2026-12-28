@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 16:11:04 +0100
+Subject: [PATCH] wifi: mt6797: keep the link usable after a roam
+
+When iwd roams by authenticating to another access point it removes the
+pairwise key only. mac80211 keeps the old group key until the new one of
+the same key ID takes its place. The re-arm waited for both removals, so
+the next association was refused and the interface stayed at "connecting"
+until iwd or the radio was restarted.
+
+Remember the keys that mac80211 holds, and re-arm once the pairwise key is
+gone and only group keys remain. Those belong to the ended lifetime: when
+mac80211 removes one later, leave the new lifetime alone.
+
+Six of six roams each worked on WPA2 and on WPA3, in 0.7 to 1.8 s.
+
+Signed-off-by: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+---
+ drivers/net/wireless/mediatek/mt6797/join.c     |  5 ++-
+ drivers/net/wireless/mediatek/mt6797/mac-priv.h |  8 ++++
+ drivers/net/wireless/mediatek/mt6797/main.c     | 51 +++++++++++++++++++++--
+ 3 files changed, 59 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/join.c b/drivers/net/wireless/mediatek/mt6797/join.c
+index a512255..b8cddec 100644
+--- a/drivers/net/wireless/mediatek/mt6797/join.c
++++ b/drivers/net/wireless/mediatek/mt6797/join.c
+@@ -645,6 +645,8 @@ static void mt6797_mac_epoch_reset(struct mt6797_mac *mac)
+ {
+ 	unsigned long flags;
+ 
++	mac->ccmp_ptk_up = NULL;
++	mac->ccmp_gtk_stale = mt6797_mac_group_keys_up(mac);
+ 	mac->native_diag_state = MT6797_ND_IDLE;
+ 	mac->native_diag_engaged = false;
+ 	mac->native_diag_sample_done = false;
+@@ -2193,7 +2195,8 @@ void mt6797_mac_join_work(struct work_struct *work)
+ 		 */
+ 		if (!mac->join_closed && (mac->join_key_pairwise_submitted ||
+ 					  mac->join_key_group_submitted) &&
+-		    mac->ccmp_key_disables < 2) {
++		    mac->ccmp_key_disables < 2 &&
++		    (mac->ccmp_ptk_up || !mt6797_mac_group_keys_up(mac))) {
+ 			dev_info(wiphy_dev(mac->hw->wiphy),
+ 				 "one-shot WLAN join rearm deferred: key_removals=%u\n",
+ 				 mac->ccmp_key_disables);
+diff --git a/drivers/net/wireless/mediatek/mt6797/mac-priv.h b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+index 808a0d2..2364cde 100644
+--- a/drivers/net/wireless/mediatek/mt6797/mac-priv.h
++++ b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+@@ -613,6 +613,13 @@ struct mt6797_mac {
+ 		bool join_sta_removed, join_rearm_pending, join_closed;
+ 		/* mac80211 key removals seen in this epoch; the re-arm waits for both. */
+ 		unsigned int ccmp_key_disables;
++		/* The keys mac80211 holds as installed here, compared and never
++		 * dereferenced. In a roam iwd leaves the old group keys to
++		 * mac80211, which removes one only as the next access point's
++		 * takes its place: those of an ended lifetime are stale.
++		 */
++		struct ieee80211_key_conf *ccmp_ptk_up, *ccmp_gtk_up[4];
++		u8 ccmp_gtk_stale;
+ 		/* Scans that mac80211 never followed with a join; boot-scoped. */
+ 		unsigned int join_idle_scans;
+ 		/* Copied stack state only: no BSS/STA/chanctx pointer is retained. */
+@@ -911,6 +918,7 @@ int mt6797_rx_reorder_expire_all(struct mt6797_mac *mac,
+ void mt6797_rx_reorder_drop(struct mt6797_mac *mac);
+ 
+ int mt6797_mfp_rx(struct mt6797_mac *mac, size_t bytes, struct sk_buff_head *received);
++unsigned int mt6797_mac_group_keys_up(const struct mt6797_mac *mac);
+ int mt6797_ccmp_queue_rx(struct mt6797_mac *mac, size_t bytes,
+ 			 struct sk_buff_head *received);
+ 
+diff --git a/drivers/net/wireless/mediatek/mt6797/main.c b/drivers/net/wireless/mediatek/mt6797/main.c
+index b11d013..9819f15 100644
+--- a/drivers/net/wireless/mediatek/mt6797/main.c
++++ b/drivers/net/wireless/mediatek/mt6797/main.c
+@@ -1623,6 +1623,16 @@ static void mt6797_mac_mgd_complete_tx(struct ieee80211_hw *hw,
+  * the lifetime fail-stop. DISABLE_KEY submits
+  * nothing: the lifetime retires its keys explicitly in the cleanup.
+  */
++/* A bit for each group key that mac80211 has not removed. */
++unsigned int mt6797_mac_group_keys_up(const struct mt6797_mac *mac)
++{
++	unsigned int i, up = 0;
++
++	for (i = 0; i < ARRAY_SIZE(mac->ccmp_gtk_up); i++)
++		up |= mac->ccmp_gtk_up[i] ? BIT(i) : 0;
++	return up;
++}
++
+ /* DISABLE_KEY completes locally, never asserts firmware key deletion. */
+ static int mt6797_ccmp_disable_key(struct mt6797_mac *mac)
+ {
+@@ -1961,9 +1971,9 @@ static int mt6797_mac_mfp_start(struct mt6797_mac *mac, struct ieee80211_key_con
+ 	return 0;
+ }
+ 
+-static int mt6797_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+-			      struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+-			      struct ieee80211_key_conf *key)
++static int mt6797_mac_do_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
++				 struct ieee80211_vif *vif, struct ieee80211_sta *sta,
++				 struct ieee80211_key_conf *key)
+ {
+ 	struct mt6797_mac *mac = hw->priv;
+ 	bool pairwise = key->flags & IEEE80211_KEY_FLAG_PAIRWISE;
+@@ -1976,6 +1986,19 @@ static int mt6797_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		mutex_lock(&mac->mutex);
+ 		if (mac->ccmp_gtk_deferred == key)
+ 			mac->ccmp_gtk_deferred = NULL;
++		if (mac->ccmp_ptk_up == key)
++			mac->ccmp_ptk_up = NULL;
++		if (!pairwise && key->keyidx >= 0 && key->keyidx <= 3 &&
++		    mac->ccmp_gtk_up[key->keyidx] == key) {
++			bool stale = mac->ccmp_gtk_stale & BIT(key->keyidx);
++
++			mac->ccmp_gtk_up[key->keyidx] = NULL;
++			mac->ccmp_gtk_stale &= ~BIT(key->keyidx);
++			if (stale) {
++				mutex_unlock(&mac->mutex);
++				return 0;
++			}
++		}
+ 		/* A group key already replaced: its entry holds the new one. */
+ 		if (!pairwise && mac->join_group_renewals && mac->ccmp_ptk &&
+ 		    mac->ccmp_gtk && mac->ccmp_gtk != key) {
+@@ -2173,7 +2196,7 @@ static int mt6797_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		mutex_unlock(&mac->mutex);
+ 		/* A failure ends the lifetime there; the pairwise key stands. */
+ 		if (deferred)
+-			mt6797_mac_set_key(hw, SET_KEY, vif, NULL, deferred);
++			mt6797_mac_do_set_key(hw, SET_KEY, vif, NULL, deferred);
+ 		return 0;
+ 	} else {
+ 		mac->join_key_group = 1;
+@@ -2709,6 +2732,26 @@ static int mt6797_mac_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif
+ 	return -EOPNOTSUPP;
+ }
+ 
++static int mt6797_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
++			      struct ieee80211_vif *vif, struct ieee80211_sta *sta,
++			      struct ieee80211_key_conf *key)
++{
++	int ret = mt6797_mac_do_set_key(hw, cmd, vif, sta, key);
++	struct mt6797_mac *mac = hw->priv;
++
++	if (cmd != SET_KEY || ret)
++		return ret;
++	mutex_lock(&mac->mutex);
++	if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) {
++		mac->ccmp_ptk_up = key;
++	} else if (key->keyidx >= 0 && key->keyidx <= 3) {
++		mac->ccmp_gtk_up[key->keyidx] = key;
++		mac->ccmp_gtk_stale &= ~BIT(key->keyidx);
++	}
++	mutex_unlock(&mac->mutex);
++	return 0;
++}
++
+ static const struct ieee80211_ops mt6797_mac_ops = {
+ 	.tx = mt6797_mac_tx,
+ 	.conf_tx = mt6797_mac_conf_tx,
+-- 
+2.47.3
+
