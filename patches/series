@@ -1084,3 +1084,4 @@ v7.4/1073-wifi-mt6797-keep-a-scan-through-a-WLAN-restart.patch
 v7.4/1074-wifi-mt6797-log-the-interrupt-counts-ever-more-rarel.patch
 v7.4/1075-wifi-mt6797-support-WPA3-Personal-and-management-fra.patch
 v7.4/1076-wifi-mt6797-keep-the-link-usable-after-a-roam.patch
+v7.4/1077-wifi-mt6797-ignore-a-request-repeated-as-its-answer-.patch

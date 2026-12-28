@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 16:11:04 +0100
+Subject: [PATCH] wifi: mt6797: ignore a request repeated as its answer arrives
+
+mac80211 repeats an authentication or association request after a timeout.
+If the answer has just come in and waits to be read, the driver took the
+repeat for an error, stopped with -95 and restarted the WLAN. Seen once in
+the roaming tests.
+
+The repeat is not needed: close the transmit window and let mac80211 read
+the answer.
+
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+---
+ drivers/net/wireless/mediatek/mt6797/main.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/main.c b/drivers/net/wireless/mediatek/mt6797/main.c
+index 9819f15..64decd2 100644
+--- a/drivers/net/wireless/mediatek/mt6797/main.c
++++ b/drivers/net/wireless/mediatek/mt6797/main.c
+@@ -1532,6 +1532,23 @@ static void mt6797_mac_mgd_prepare_tx(struct ieee80211_hw *hw,
+ 		mutex_unlock(&mac->mutex);
+ 		return;
+ 	}
++	/* mac80211 repeats a request in the moment its answer arrives, which it
++	 * reads next. The repeat is not needed, and not an error.
++	 */
++	if (vif == mac->vif && !info->link_id && mac->join_running &&
++	    !mac->join_retired && !mac->closing && !mac->first_error &&
++	    ((info->subtype == IEEE80211_STYPE_AUTH && !mac->join_sae &&
++	      mac->join_auth_received && !mac->join_authenticated) ||
++	     ((info->subtype == IEEE80211_STYPE_ASSOC_REQ ||
++	       info->subtype == IEEE80211_STYPE_REASSOC_REQ) &&
++	      mac->join_authenticated && mac->join_assoc_received))) {
++		spin_lock_irqsave(&mac->join_queue.lock, flags);
++		mac->join_open = false;
++		mac->join_tx_allowed = 0;
++		spin_unlock_irqrestore(&mac->join_queue.lock, flags);
++		mutex_unlock(&mac->mutex);
++		return;
++	}
+ 	admitted = vif == mac->vif && !vif->valid_links && !info->link_id &&
+ 		   mac->join_peer_ready && mac->join_running &&
+ 		   !mac->join_retired && !mac->closing && !mac->first_error &&
+-- 
+2.47.3
+
