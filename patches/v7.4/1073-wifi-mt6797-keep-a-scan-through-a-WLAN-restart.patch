@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:54:57 +0100
+Subject: [PATCH] wifi: mt6797: keep a scan through a WLAN restart
+
+A scan asked for while the WLAN restarts was refused with -95. iwd does
+not try again, so the device stayed offline until iwd was restarted.
+
+Keep the scan until the new lifetime is ready, as at the first start. If
+the restart fails, or takes more than 15 s, end the scan as aborted.
+
+Signed-off-by: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+---
+ drivers/net/wireless/mediatek/mt6797/mac-priv.h |  4 ++
+ drivers/net/wireless/mediatek/mt6797/main.c     | 45 +++++++++++++++++++++--
+ 2 files changed, 45 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/mac-priv.h b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+index 8960365..d9c9f70 100644
+--- a/drivers/net/wireless/mediatek/mt6797/mac-priv.h
++++ b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+@@ -483,6 +483,8 @@ struct mt6797_mac {
+ 	struct sk_buff_head join_queue;
+ 	struct delayed_work join_work;
+ 	struct delayed_work ccmp_loss_work;
++	/* Ends a scan held for a restart that never came back. */
++	struct delayed_work held_work;
+ 	/* Sends a held power-save profile once the data phase is settled. */
+ 	struct work_struct ps_work;
+ 	/* Serializes scan/join RX, TX status and completed key withdrawal. */
+@@ -794,6 +796,8 @@ struct mt6797_mac {
+  */
+ #define MT6797_TX_STURDY_FRAMES 8U
+ #define MT6797_TX_STURDY_CODE 0x4bU
++/* The longest a scan waits for a restart to finish. */
++#define MT6797_SCAN_HELD_MS 15000U
+ 
+ /* A current, owned monitor notification is a normal connection loss, not a
+  * malformed transport event. End traffic and queue standard core teardown;
+diff --git a/drivers/net/wireless/mediatek/mt6797/main.c b/drivers/net/wireless/mediatek/mt6797/main.c
+index edc7cdb..9db66be 100644
+--- a/drivers/net/wireless/mediatek/mt6797/main.c
++++ b/drivers/net/wireless/mediatek/mt6797/main.c
+@@ -1054,8 +1054,18 @@ static int mt6797_mac_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif
+ retry:
+ 	mutex_lock(&mac->mutex);
+ 	/* A closed lifetime has nothing left to scan with. */
+-	if (mac->vif == vif && (mac->closing || mac->first_error || mac->join_closed))
+-		mt6797_mac_request_restart(mac);
++	if (mac->vif == vif && (mac->closing || mac->first_error || mac->join_closed) &&
++	    mt6797_mac_request_restart(mac) && mac->started && !mac->scan_held) {
++		/* iwd does not retry a refused scan, so it would stay offline
++		 * after the restart. Keep the scan for mt6797_mac_scan_ready(),
++		 * as at the start; held_work ends it if the restart fails.
++		 */
++		mac->scan_held = request;
++		schedule_delayed_work(&mac->held_work, msecs_to_jiffies(MT6797_SCAN_HELD_MS));
++		dev_info(wiphy_dev(hw->wiphy), "WLAN scan held for the restart\n");
++		ret = 0;
++		goto out;
++	}
+ 	if (!mac->started || mac->vif != vif ||
+ 	    mac->closing || mac->first_error || mac->join_closed)
+ 		goto out;
+@@ -1213,6 +1223,23 @@ out:
+ 	return ret;
+ }
+ 
++static void mt6797_mac_held_work(struct work_struct *work)
++{
++	struct mt6797_mac *mac = container_of(to_delayed_work(work),
++					      struct mt6797_mac, held_work);
++	struct cfg80211_scan_info info = {.aborted = true};
++	bool held;
++
++	wiphy_lock(mac->hw->wiphy);
++	mutex_lock(&mac->mutex);
++	held = mac->scan_held;
++	mac->scan_held = NULL;
++	mutex_unlock(&mac->mutex);
++	if (held)
++		ieee80211_scan_completed(mac->hw, &info);
++	wiphy_unlock(mac->hw->wiphy);
++}
++
+ static void mt6797_mac_cancel_scan(struct ieee80211_hw *hw,
+ 				   struct ieee80211_vif *vif)
+ {
+@@ -2712,7 +2739,9 @@ static void mt6797_mac_halt(struct ieee80211_hw *hw)
+ 		wiphy_work_flush(hw->wiphy, NULL);
+ 	}
+ 	mt6797_mac_join_close(mac);
+-	mt6797_mac_cancel_scan(hw, NULL);
++	/* A scan held for this restart was never begun and waits for its end. */
++	if (!mac->scan_held)
++		mt6797_mac_cancel_scan(hw, NULL);
+ 	mutex_lock(&mac->mutex);
+ 	WRITE_ONCE(mac->halted, true);
+ 	mac->closing = true;
+@@ -2750,6 +2779,7 @@ static int mt6797_mac_resume(struct device *dev, struct ieee80211_hw *hw,
+ 			     bool reattach, int sequence)
+ {
+ 	struct mt6797_mac *mac = hw->priv;
++	struct ieee80211_scan_request *held;
+ 	unsigned long flags;
+ 	int ret;
+ 
+@@ -2757,7 +2787,9 @@ static int mt6797_mac_resume(struct device *dev, struct ieee80211_hw *hw,
+ 	wiphy_lock(hw->wiphy);
+ 	mutex_lock(&mac->mutex);
+ 	spin_lock_irqsave(&mac->join_queue.lock, flags);
++	held = mac->scan_held;
+ 	memset(&mac->lifetime, 0, sizeof(mac->lifetime));
++	mac->scan_held = held;
+ 	spin_unlock_irqrestore(&mac->join_queue.lock, flags);
+ 	mac->hif = hif;
+ 	mac->sequence = sequence;
+@@ -2835,6 +2867,7 @@ static int mt6797_mac_register(struct device *dev, struct mt6797_hif *hif,
+ 	mutex_init(&mac->mutex);
+ 	mac->hw = hw;
+ 	INIT_DELAYED_WORK(&mac->scan_work, mt6797_mac_scan_work);
++	INIT_DELAYED_WORK(&mac->held_work, mt6797_mac_held_work);
+ 	skb_queue_head_init(&mac->join_queue);
+ 	skb_queue_head_init(&mac->credit_retired_queue);
+ 	INIT_DELAYED_WORK(&mac->join_work, mt6797_mac_join_work);
+@@ -2950,6 +2983,7 @@ static int mt6797_mac_register(struct device *dev, struct mt6797_hif *hif,
+ 	wiphy_unlock(hw->wiphy);
+ 	if (ret) {
+ 		ieee80211_unregister_hw(hw);
++		cancel_delayed_work_sync(&mac->held_work);
+ 		goto free_hw;
+ 	}
+ 	mac->irq = mt6797_mac_request_irq(dev, mac);
+@@ -2989,9 +3023,11 @@ static void mt6797_mac_scan_ready(struct ieee80211_hw *hw, int status)
+ 	vif = mac->vif;
+ 	held = mac->scan_held;
+ 	mac->scan_held = NULL;
++	cancel_delayed_work(&mac->held_work);
+ 	mutex_unlock(&mac->mutex);
+ 	if (held) {
+-		ret = mt6797_mac_hw_scan(hw, vif, held);
++		/* After a failed start a scan would only ask for another restart. */
++		ret = status ? status : mt6797_mac_hw_scan(hw, vif, held);
+ 		if (ret)
+ 			ieee80211_scan_completed(hw, &info);
+ 	}
+@@ -3006,6 +3042,7 @@ static void mt6797_mac_unregister(struct ieee80211_hw *hw)
+ 	struct mt6797_mac *mac = hw->priv;
+ 
+ 	ieee80211_unregister_hw(hw);
++	cancel_delayed_work_sync(&mac->held_work);
+ 	if (mac->irq > 0)
+ 		disable_irq(mac->irq);
+ 	cancel_delayed_work_sync(&mac->ccmp_loss_work);
+-- 
+2.47.3
+
