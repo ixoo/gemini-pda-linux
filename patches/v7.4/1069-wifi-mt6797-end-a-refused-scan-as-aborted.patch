@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:54:57 +0100
+Subject: [PATCH] wifi: mt6797: end a refused scan as aborted
+
+A scan asked for while a link is being set up or torn down returned
+-EBUSY. iwd holds such a scan until another one ends, and queues
+connections behind it. With no other scan running it stayed at
+"connecting" until a restart.
+
+Take the scan and end it at once as aborted, which iwd passes over.
+
+Signed-off-by: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+---
+ drivers/net/wireless/mediatek/mt6797/mac-priv.h |  1 +
+ drivers/net/wireless/mediatek/mt6797/main.c     | 20 ++++++++++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/mac-priv.h b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+index 1607ae1..02654ff 100644
+--- a/drivers/net/wireless/mediatek/mt6797/mac-priv.h
++++ b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+@@ -751,6 +751,7 @@ struct mt6797_mac {
+ 		bool scan_ready, scan_used, scan_active, bss_active;
+ 		/* A scan asked for before scan_ready, submitted once it is. */
+ 		struct ieee80211_scan_request *scan_held;
++		bool scan_refused; /* ended as aborted, never begun */
+ 		bool scan_beacon, scan_credit, scan_frame_seen;
+ 		u8 scan_packet[MT6797_HIF_RX_MAX_PACKET] __aligned(2);
+ 	);
+diff --git a/drivers/net/wireless/mediatek/mt6797/main.c b/drivers/net/wireless/mediatek/mt6797/main.c
+index 30ad4e7..1601263 100644
+--- a/drivers/net/wireless/mediatek/mt6797/main.c
++++ b/drivers/net/wireless/mediatek/mt6797/main.c
+@@ -1048,6 +1048,9 @@ static int mt6797_mac_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif
+ 	unsigned int rearm_waits = 0;
+ 	int ret = -EOPNOTSUPP, slot;
+ 
++	mutex_lock(&mac->mutex);
++	mac->scan_refused = false;
++	mutex_unlock(&mac->mutex);
+ retry:
+ 	mutex_lock(&mac->mutex);
+ 	/* A closed lifetime has nothing left to scan with. */
+@@ -1194,7 +1197,19 @@ out:
+ 	if (ret && ret != -EBUSY && mac->scan_used && !mac->join_data_phase)
+ 		dev_err(wiphy_dev(hw->wiphy),
+ 			"one-shot passive WLAN submission stopped: status=%d\n", ret);
++	/* Busy is ours to explain, not the supplicant's: iwd holds a scan refused
++	 * with -EBUSY until another scan ends, and its connections queue behind
++	 * it. With none running it then never connects again. Take the scan and
++	 * end it at once as aborted, which iwd passes over.
++	 */
++	mac->scan_refused = ret == -EBUSY;
+ 	mutex_unlock(&mac->mutex);
++	if (ret == -EBUSY) {
++		struct cfg80211_scan_info info = {.aborted = true};
++
++		ieee80211_scan_completed(hw, &info);
++		ret = 0;
++	}
+ 	return ret;
+ }
+ 
+@@ -1209,6 +1224,11 @@ static void mt6797_mac_cancel_scan(struct ieee80211_hw *hw,
+ 	unsigned long flags;
+ 
+ 	mutex_lock(&mac->mutex);
++	/* Never begun, and its end is already reported. */
++	if (mac->scan_refused) {
++		mutex_unlock(&mac->mutex);
++		return;
++	}
+ 	if (mac->scan_online) {
+ 		/* The connection stays; the worker sends the firmware's cancel. */
+ 		mac->scan_online_cancel = !!mac->scan_sequence;
+-- 
+2.47.3
+
