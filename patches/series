@@ -1110,3 +1110,4 @@ v7.4/1099-net-wwan-mt6797-ccci-restore-AP-CLDMA-after-system-r.patch
 v7.4/1100-soc-mediatek-mt6797-md1-share-INFRACFG-with-CONSYS.patch
 v7.4/1101-phy-mediatek-mt6797-tphy-switch-the-left-port-to-UAR.patch
 v7.4/1102-soc-mediatek-mt6797-keep-the-modem-s-transmit-supply.patch
+v7.4/1103-soc-mediatek-mt6797-md1-leave-the-modem-alone-until-.patch

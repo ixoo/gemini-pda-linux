@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Mon, 28 Dec 2026 16:03:24 -0500
+Subject: [PATCH] soc: mediatek: mt6797-md1: leave the modem alone until it is
+ wanted
+
+The modem's drivers read the bootloader's modem table, the modem's boot
+status, its mailbox and the remap registers at every boot, before anyone
+asked for the modem. The bootloader loads a modem image on Wi-Fi-only
+Geminis too, so none of this tells whether there is a modem to use.
+
+Let them turn their devices down until userspace registers the unit's
+calibration, which is what starts the modem. The registration then
+attaches them in order, because nothing else would try them again.
+Deferring them instead would warn at every boot that they still wait.
+
+Without a registration the modem is left as the bootloader left it.
+
+Signed-off-by: Julien Etienne <julien.etienne@gmail.com>
+---
+ drivers/net/wwan/mediatek/mtk_mt6797_ccci.c   |  3 ++
+ .../mediatek/mt6797-md1-boot-status-observe.c |  4 ++
+ drivers/soc/mediatek/mt6797-md1-cold-owner.c  |  3 ++
+ drivers/soc/mediatek/mt6797-md1-fs-provider.c | 42 +++++++++++++++++++
+ .../mediatek/mt6797-md1-lk-handoff-probe.c    |  7 ++++
+ .../soc/mediatek/mt6797-md1-remap-observe.c   |  4 ++
+ .../soc/mediatek/mt6797-md1-fs-provider.h     |  2 +
+ 7 files changed, 65 insertions(+)
+
+diff --git a/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c b/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
+index 719af7b..f6b06ee 100644
+--- a/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
++++ b/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
+@@ -2767,6 +2767,9 @@ static int mt6797_ccci_probe(struct platform_device *pdev)
+ 	struct resource smem_res;
+ 	int ret;
+ 
++	/* Off until userspace asks for the modem; it is attached again then. */
++	if (!mt6797_md1_fs_provider_registered())
++		return -ENODEV;
+ 	ret = mt6797_ccci_validate_resources(pdev);
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret,
+diff --git a/drivers/soc/mediatek/mt6797-md1-boot-status-observe.c b/drivers/soc/mediatek/mt6797-md1-boot-status-observe.c
+index a9248d2..6aea871 100644
+--- a/drivers/soc/mediatek/mt6797-md1-boot-status-observe.c
++++ b/drivers/soc/mediatek/mt6797-md1-boot-status-observe.c
+@@ -29,6 +29,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/soc/mediatek/mt6797-md1-boot-status-observe.h>
++#include <linux/soc/mediatek/mt6797-md1-fs-provider.h>
+ #include <linux/soc/mediatek/mt6797-md1-lk-handoff.h>
+ #include <linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h>
+ 
+@@ -231,6 +232,9 @@ static int mt6797_md1_boot_status_probe(struct platform_device *pdev)
+ 				       "mediatek,experimental-md1-boot-status"))
+ 		return dev_err_probe(dev, -EPERM,
+ 			"refusing MD1 boot-status observation without DT configuration\n");
++	/* Off until userspace asks for the modem; it is attached again then. */
++	if (!mt6797_md1_fs_provider_registered())
++		return -ENODEV;
+ 	/*
+ 	 * This observer is meaningful only after the LK hand-off probe has verified
+ 	 * the native v2 table, image/load evidence and live CCCI mblock contract.
+diff --git a/drivers/soc/mediatek/mt6797-md1-cold-owner.c b/drivers/soc/mediatek/mt6797-md1-cold-owner.c
+index 825c4d9..66a6d64 100644
+--- a/drivers/soc/mediatek/mt6797-md1-cold-owner.c
++++ b/drivers/soc/mediatek/mt6797-md1-cold-owner.c
+@@ -2270,6 +2270,9 @@ static int mt6797_md1_cold_owner_probe(struct platform_device *pdev)
+ 				       "mediatek,stage-md1-boot-vector-release"))
+ 		return dev_err_probe(&pdev->dev, -EPERM,
+ 			"MD1 boot candidate requires independent cold-owner and release gates\n");
++	/* Off until userspace asks for the modem; it is attached again then. */
++	if (!mt6797_md1_fs_provider_registered())
++		return -ENODEV;
+ 	if (atomic_read(&mt6797_md1_cold_owner_fatal_latch))
+ 		return dev_err_probe(&pdev->dev, -EUCLEAN,
+ 			"MD1 candidate was previously attempted; reset/reboot required\n");
+diff --git a/drivers/soc/mediatek/mt6797-md1-fs-provider.c b/drivers/soc/mediatek/mt6797-md1-fs-provider.c
+index a1e7a67..462ffd9 100644
+--- a/drivers/soc/mediatek/mt6797-md1-fs-provider.c
++++ b/drivers/soc/mediatek/mt6797-md1-fs-provider.c
+@@ -51,6 +51,20 @@ bool mt6797_md1_fs_provider_enabled(void)
+ }
+ EXPORT_SYMBOL_GPL(mt6797_md1_fs_provider_enabled);
+ 
++/* Has userspace asked for the modem in this boot? */
++bool mt6797_md1_fs_provider_registered(void)
++{
++	unsigned long flags;
++	bool registered;
++
++	spin_lock_irqsave(&provider_lock, flags);
++	registered = provider_state.stage == MT6797_FS_READY ||
++		     provider_state.stage == MT6797_FS_CONSUMED;
++	spin_unlock_irqrestore(&provider_lock, flags);
++	return registered;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_fs_provider_registered);
++
+ /* No VFS callbacks: safe under the IRQ-safe state lock and from NAPI. */
+ static bool mt6797_fs_readonly(struct file *file)
+ {
+@@ -1305,6 +1319,28 @@ static struct device *mt6797_fs_find_cold(void)
+ 	return pdev ? &pdev->dev : ERR_PTR(-ENODEV);
+ }
+ 
++/*
++ * The modem's drivers turn their devices down until the registration, so that
++ * nothing reads a modem register before it. Nothing else would try them again:
++ * attach them here.
++ */
++static void mt6797_fs_attach(const char *compatible)
++{
++	struct platform_device *pdev;
++	struct device_node *node;
++	int ret;
++
++	node = of_find_compatible_node(NULL, NULL, compatible);
++	pdev = node ? of_find_device_by_node(node) : NULL;
++	of_node_put(node);
++	if (!pdev)
++		return;
++	ret = device_attach(&pdev->dev);
++	if (ret <= 0)
++		dev_warn(&pdev->dev, "attach for the modem start returned %d\n", ret);
++	put_device(&pdev->dev);
++}
++
+ static int mt6797_fs_validate_root(struct file *file, unsigned int ram,
+ 				   struct mt6797_md1_fs_stats *stats)
+ {
+@@ -1546,10 +1582,16 @@ static int mt6797_fs_register_fds(const int *fds, unsigned int count, unsigned i
+ 	ret = mt6797_fs_reprobe(&provider_state);
+ 	spin_unlock_irqrestore(&provider_lock, flags);
+ 	if (!ret) {
++		/* The read-only steps that the cold owner needs, in order. */
++		mt6797_fs_attach("mediatek,mt6797-md1-lk-handoff-probe");
++		mt6797_fs_attach("mediatek,mt6797-md1-boot-status-observe");
++		mt6797_fs_attach("mediatek,mt6797-md1-remap-observe");
+ 		/* Exact device only; its normal probe retains every independent gate. */
+ 		ret = device_attach(cold);
+ 		if (ret < 0)
+ 			dev_warn(cold, "FS authority published; target attach returned %d\n", ret);
++		/* The network and AT driver, which needs what the cold owner started. */
++		mt6797_fs_attach("mediatek,mt6797-ccci");
+ 	}
+ 	put_device(cold);
+ 	/* Success reports publication, not GO. An ordinary deferred probe may
+diff --git a/drivers/soc/mediatek/mt6797-md1-lk-handoff-probe.c b/drivers/soc/mediatek/mt6797-md1-lk-handoff-probe.c
+index fcae900..46ec646 100644
+--- a/drivers/soc/mediatek/mt6797-md1-lk-handoff-probe.c
++++ b/drivers/soc/mediatek/mt6797-md1-lk-handoff-probe.c
+@@ -29,6 +29,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/seq_file.h>
+ #include <linux/soc/mediatek/mt6797-md1-firmware.h>
++#include <linux/soc/mediatek/mt6797-md1-fs-provider.h>
+ #include <linux/soc/mediatek/mt6797-md1-lk-handoff.h>
+ #include <linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h>
+ #include <linux/soc/mediatek/mt6797-md3-lk-handoff.h>
+@@ -584,6 +585,12 @@ static int mt6797_md1_lk_handoff_probe(struct platform_device *pdev)
+ 	    !device_property_read_bool(dev, "mediatek,stage-lk-handoff-read-only"))
+ 		return dev_err_probe(dev, -EPERM,
+ 			"LK probe requires read-only DT configuration\n");
++	/*
++	 * The bootloader hands over a modem image on Wi-Fi-only units too, so its
++	 * table can't tell whether there is a modem to use.
++	 */
++	if (!mt6797_md1_fs_provider_registered())
++		return -ENODEV;
+ 
+ 	chosen = of_find_node_by_path("/chosen");
+ 	if (!chosen)
+diff --git a/drivers/soc/mediatek/mt6797-md1-remap-observe.c b/drivers/soc/mediatek/mt6797-md1-remap-observe.c
+index 8ebb637..9663a6e 100644
+--- a/drivers/soc/mediatek/mt6797-md1-remap-observe.c
++++ b/drivers/soc/mediatek/mt6797-md1-remap-observe.c
+@@ -25,6 +25,7 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/soc/mediatek/mt6797-md1-fs-provider.h>
+ #include <linux/soc/mediatek/mt6797-md1-lk-handoff.h>
+ #include <linux/soc/mediatek/mt6797-md1-remap-observe.h>
+ 
+@@ -94,6 +95,9 @@ static int mt6797_md1_remap_observe_probe(struct platform_device *pdev)
+ 		"mediatek,stage-lk-remap-observe-read-only"))
+ 		return dev_err_probe(dev, -EPERM,
+ 			"remap observer requires read-only DT configuration\n");
++	/* Off until userspace asks for the modem; it is attached again then. */
++	if (!mt6797_md1_fs_provider_registered())
++		return -ENODEV;
+ 
+ 	/* Do not map or read infracfg until the other gate has validated LK data. */
+ 	ret = mt6797_md1_lk_handoff_plan_get(&plan);
+diff --git a/include/linux/soc/mediatek/mt6797-md1-fs-provider.h b/include/linux/soc/mediatek/mt6797-md1-fs-provider.h
+index 24bf104..b54522f 100644
+--- a/include/linux/soc/mediatek/mt6797-md1-fs-provider.h
++++ b/include/linux/soc/mediatek/mt6797-md1-fs-provider.h
+@@ -89,6 +89,7 @@ struct file *mt6797_md1_fs_provider_open_drive(u8 drive, const char *path, bool
+ struct file *mt6797_md1_fs_provider_open_ram_drive(u8 drive, const char *path,
+ 					bool writable, bool create, bool truncate);
+ bool mt6797_md1_fs_provider_enabled(void);
++bool mt6797_md1_fs_provider_registered(void);
+ int mt6797_md1_fs_provider_require(struct device *cold);
+ int mt6797_md1_fs_provider_claim(struct device *cold);
+ int mt6797_md1_fs_provider_stats(struct mt6797_md1_fs_stats *stats);
+@@ -217,6 +218,7 @@ static inline struct file *mt6797_md1_fs_provider_open_ram_drive(u8 drive, const
+ 	return ERR_PTR(-ENODEV);
+ }
+ static inline bool mt6797_md1_fs_provider_enabled(void) { return false; }
++static inline bool mt6797_md1_fs_provider_registered(void) { return true; }
+ static inline int mt6797_md1_fs_provider_require(struct device *cold) { return 0; }
+ static inline int mt6797_md1_fs_provider_claim(struct device *cold) { return 0; }
+ static inline int mt6797_md1_fs_provider_stats(struct mt6797_md1_fs_stats *stats)

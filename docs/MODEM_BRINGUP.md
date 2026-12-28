@@ -2,14 +2,34 @@
 
 > **Status: 4G data works on one Gemini 4G (X25) with Linux 7.3.8, from Rakuten Mobile and IIJmio SIMs.
 > The patches are ported to Linux 7.4 and build there; no 7.4 kernel with them has been started yet.** The
-> [record](https://github.com/ixoo/gemini-pda-experiments/blob/main/2026-12-25-pdalinux-4g-enduser/README.md)
-> has the tests.
+> record of the tests is in
+> [gemini-pda-experiments pull request 1](https://github.com/ixoo/gemini-pda-experiments/pull/1).
 
 The `mt6797-a53-release` profile includes the MT6797 MD1 CCCI/CLDMA driver and its power and calibration
-parts, patches 1081 to 1101 and 1102, through `patches/series-a53-release` and
-`configs/gemini-a53-modem.fragment`. The station profile has neither. The modem stays off until userspace
-registers this unit's own calibration files through `/dev/mt6797-md1-fs-provider`, so a Gemini
-without them never starts it. That is expected of the Wi-Fi model, but was not checked on one.
+parts, patches 1081 to 1103, through `patches/series-a53-release` and
+`configs/gemini-a53-modem.fragment`. The station profile has neither.
+
+## When the modem starts
+
+Nothing touches the modem until userspace registers this unit's own calibration files through
+`/dev/mt6797-md1-fs-provider`, which starts it once. Until then the driver has not even read a modem register
+(1103), and deep sleep and SODI work as before.
+
+The kernel can't tell a Gemini 4G from a Wi-Fi-only one, and neither can userspace from the files. Looked at on
+a Wi-Fi-only Gemini, from a backup of its partitions and a boot of its vendor system:
+
+- **Calibration files:** `nvdata`, `protect1` and `protect2` have the same `md/` trees as on the 4G model, with
+  about as many files.
+- **Modem firmware and the bootloader's table:** the same. The vendor system runs the modem there as well: it
+  exchanges messages with it, its watchdog stays quiet, and the phone service reports it as powered.
+- **Names and numbers:** Android's properties say "Gemini 4G" there too. `proinfo` has an IMEI, and the modem's own
+  record in `nvdata` (`md/NVRAM/NVD_IMEI/MP0B_001`) has the same one in the first of its ten places.
+- **Chip:** both the X25 and the X27 were sold with 4G.
+
+The radio parts, the SIM slot and the antennas are only visible to the modem itself, so it has to be started once to
+know. gemini-pda-arch does that one time, after the first start's questions. It takes the Gemini for a 4G model if a SIM
+answers or the radio receives any network, and keeps the result. Without one, no later start registers the calibration.
+What a Wi-Fi-only Gemini's modem answers with this kernel has not been seen yet.
 
 ## Where the driver comes from
 
@@ -20,9 +40,9 @@ note in each says what changed here. Neither source signed off its commits, so t
 `Signed-off-by`. Left out are the driver of the CDMA modem (MD3), an older CLDMA driver, and hzykiss's
 rewrite of the watchdog driver.
 
-Patches 1095 to 1101 and 1102 are fixes made on a Gemini 4G: waking on data, suspend, status messages while no
+Patches 1095 to 1102 are fixes made on a Gemini 4G: waking on data, suspend, status messages while no
 program has the port open, the left USB-C port as a serial line, sharing INFRACFG with CONSYS, and the supply
-of the transmit amplifier.
+of the transmit amplifier. Patch 1103 leaves the modem alone until it is wanted.
 
 ## Command line
 
@@ -44,17 +64,16 @@ This repository does not include, and must never include:
 
 ## End-user flow in PDALinux
 
-1. Install the PDALinux release image on a Gemini 4G (X25) as usual.
-2. On boot, `gemini-modem-calibration.service` reads the unit's stock `nvdata`,
-   `protect1` and `protect2` partitions **read-only** (`ro,noload`), copies the
-   contents of their `md/` directories into size-limited tmpfs (`md/NVRAM/...`
-   becomes drive-root `Z:/NVRAM/...`) and registers them through
-   `/dev/mt6797-md1-fs-provider`. Registration starts the modem once. It is
-   attempted at most once per boot and never retries in the same boot.
-   Status is written to `/run/gemini/modem-status` and the journal. Calibration
+1. Install the PDALinux release image on a Gemini 4G (X25) as usual, and put the SIM in.
+2. After the first start's questions the system looks for a modem once; `sudo gemini modem try` does it again. This starts
+   `gemini-modem-calibration.service`, which reads the unit's stock `nvdata`, `protect1` and `protect2`
+   partitions **read-only** (`ro,noload`), copies the contents of their `md/` directories into size-limited
+   tmpfs (`md/NVRAM/...` becomes drive-root `Z:/NVRAM/...`) and registers them through
+   `/dev/mt6797-md1-fs-provider`. Registration starts the modem once. It is attempted at most once per boot and
+   never retries in the same boot. Status is written to `/run/gemini/modem-status` and the journal. Calibration
    contents and tree digests are not logged.
-3. Switch mobile data on from its icon in the bar, or with `gemini modem connect`. Each time, the SIM is read
-   and connected with the settings that fit it. The
+3. Where it found a modem, mobile data has an icon in the bar. Turned on there, or with `sudo gemini modem connect`,
+   the SIM is read and connected with the settings that fit it, and from then on at each boot. The
    [gemini-pda-arch README](https://github.com/ixoo/gemini-pda-arch#gemini-4g-x25-modem) has the details.
 
 The command performs the verified sequence: `AT+CFUN=0`, APN/authentication
@@ -72,8 +91,8 @@ otherwise `/etc/resolv.conf`).
 
 - With the modem active in the current boot, PDALinux's systemd-sleep hook
   selects **s2idle** for that sleep cycle (the verified modem-on suspend path)
-  and restores the previous choice afterwards. Wi-Fi-only units and boots
-  without a modem attempt keep the normal deep (`mem`) path.
+  and restores the previous choice afterwards. Boots without a modem attempt
+  keep the normal deep (`mem`) path.
 - In-tree deep suspend (`mem`) with the modem powered is **not** supported:
   `mt6797-spm-sleep` refuses while `MD1_PWR_CON` is on. Patch 1099 preserves
   CLDMA rings across a future deep resume, but modem-on deep validation used an
@@ -87,9 +106,10 @@ otherwise `/etc/resolv.conf`).
   reboot. The driver also latches on modem WDT, CLDMA error or CCCI protocol
   failure; `wwan0at0` disappears until a platform reboot. There is no automatic
   in-boot recovery or retry loop.
-- When a partition or its `md/` tree is absent, as expected on Wi-Fi-only units, the
-  calibration service records `modem=unsupported` and exits without starting
-  the modem or blocking boot.
+- When a partition or its `md/` tree is absent, the calibration service records
+  `modem=unsupported` and exits without starting the modem.
+- The driver cannot switch the modem off again. After a try that found none, it stays powered until the next restart,
+  and sleep uses s2idle until then.
 - `wdt_fatal` defaults to treating a modem watchdog interrupt as terminal.
   Do not loop CFUN or cold starts.
 - Release images use the normal charging guard and DTB. Bring-up test DTBs
@@ -102,13 +122,15 @@ otherwise `/etc/resolv.conf`).
 
 ## Scope and what is open
 
-- In scope: LTE data with a single APN, IPv4 with IPv6 best effort. Out of scope: voice, SMS, eSIM, CDMA (MD3),
-  a SIM PIN, roaming and multiple APNs.
-- Not tested: Linux 7.4, a Wi-Fi-only unit with this kernel, a completed s2idle on battery, other operators.
+- In scope: LTE data with a single APN, IPv4 only: the release kernel has no IPv6. Out of scope: voice, SMS, eSIM,
+  CDMA (MD3), a SIM PIN, roaming and multiple APNs.
+- Not tested: Linux 7.4, leaving the modem alone until it is asked for (1103), a Wi-Fi-only unit with this kernel, a
+  completed s2idle on battery, other operators.
 - The modem's device tree nodes need bindings for `dtbs_check`.
 - Everything is built in, because the start code and the driver can't be modules yet.
-- The watchdog no longer raises an interrupt before it resets (1071): the modem refuses to start while it does.
-  A hang then resets the Gemini after about 31 s, without an early warning, on Wi-Fi-only units too.
+- The modem starts only with a watchdog that resets by itself, without an interrupt first. That is what the released
+  device tree has, with or without the modem: a hang resets the Gemini after about 31 s. The base device tree of
+  the development builds still has the interrupt, and there the modem refuses to start.
 - While the modem is on, `mt6797-spm-sleep` refuses SODI, the deep idle state, so it costs battery.
 - What raises the PMIC's over-current flag on the transmit supply (1102) is not known.
 

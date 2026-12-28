@@ -1,13 +1,12 @@
 # The MT6797's own modem (MD1), for the Gemini 4G (X25), in the release kernel.
-# It stays off until userspace registers the unit's own calibration through
-# /dev/mt6797-md1-fs-provider. A Wi-Fi-only unit has none, so there it never starts.
+# Nothing touches the modem until userspace registers the unit's own calibration through
+# /dev/mt6797-md1-fs-provider. Wi-Fi-only units have the same files, so gemini-pda-arch does that
+# only when the owner switches mobile data on, or where a SIM has connected before.
 # Firmware and calibration are not in this repository. See docs/MODEM_BRINGUP.md.
 # Off in the usbdiag fragment.
 CONFIG_WWAN=y
-# Dual-stack data: IPv6 core only, no tunnel modules. The base usbdiag
-# fragment leaves IPv6 off for its minimal IPv4 link.
-CONFIG_IPV6=y
-# CONFIG_IPV6_SIT is not set
+# IPv6 stays off, as in every release so far: mobile data is set up for IPv4 only, and an IPv6
+# route over 4G alone would be used, and paid for, with Wi-Fi up as well.
 # Defaults of WWAN for PCIe modems, which the Gemini can't have.
 # CONFIG_MHI_WWAN_CTRL is not set
 # CONFIG_MHI_WWAN_MBIM is not set

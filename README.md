@@ -27,8 +27,8 @@ system. What works and what doesn't, the device facts and the safety rules are i
 Most profiles belong to finished experiments. The current ones are `mt6797-a53-release`, the released
 kernel, and `mt6797-a53-station-dvfs`, the same with debugging on and without the modem.
 
-The released kernel has a driver for the modem of the Gemini 4G (X25). It stays off until the system registers
-the unit's own calibration. [The modem notes](docs/MODEM_BRINGUP.md) say how it works, where the driver comes from
+The released kernel has a driver for the modem of the Gemini 4G (X25). It leaves the modem alone until the system
+registers the unit's own calibration. [The modem notes](docs/MODEM_BRINGUP.md) say how it works, where the driver comes from
 and what was tested.
 
 ## Build it
