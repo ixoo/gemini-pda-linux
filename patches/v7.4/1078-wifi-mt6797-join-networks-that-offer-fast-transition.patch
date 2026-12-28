@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 16:11:04 +0100
+Subject: [PATCH] wifi: mt6797: join networks that offer fast transition
+
+A network with fast transition (802.11r) was refused for its AKM and its
+mobility domain element.
+
+Accept both. A fast roam needs an authentication to the next access point
+on its channel while connected to this one, which the driver can't do yet,
+and iwd does not fall back to a normal roam. So take the mobility domain
+element out of beacons and probe responses if the network also offers an
+AKM without fast transition: the supplicant then uses that one, and roams
+normally. The parameter fast_transition=1 leaves the element in.
+
+A network with fast transition AKMs only is not changed: roaming on it
+does not work.
+
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+---
+ drivers/net/wireless/mediatek/mt6797/data.c     |  5 ++-
+ drivers/net/wireless/mediatek/mt6797/join.c     | 16 +++++----
+ drivers/net/wireless/mediatek/mt6797/mac-priv.h |  1 +
+ drivers/net/wireless/mediatek/mt6797/main.c     | 43 +++++++++++++++++++++++
+ 4 files changed, 57 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/data.c b/drivers/net/wireless/mediatek/mt6797/data.c
+index 0bb4f01..5918a7b 100644
+--- a/drivers/net/wireless/mediatek/mt6797/data.c
++++ b/drivers/net/wireless/mediatek/mt6797/data.c
+@@ -64,8 +64,10 @@ mt6797_join_rx_frame(const unsigned char *packet, size_t bytes,
+ 	if (subtype == 11 && !mt6797_join_le16(f + 24) &&
+ 	    (mt6797_join_le16(f + 26) != 2 || length != 30))
+ 		return false;
+-	/* Or SAE, whose two messages the supplicant reads. */
++	/* Or SAE or fast transition, whose answers the supplicant reads. */
+ 	if (subtype == 11 && mt6797_join_le16(f + 24) &&
++	    !(mt6797_join_le16(f + 24) == WLAN_AUTH_FT &&
++	      mt6797_join_le16(f + 26) == 2) &&
+ 	    (mt6797_join_le16(f + 24) != WLAN_AUTH_SAE ||
+ 	     mt6797_join_le16(f + 26) < 1 || mt6797_join_le16(f + 26) > 2))
+ 		return false;
+@@ -2072,6 +2074,7 @@ int mt6797_mac_join_deliver_beacon(struct mt6797_mac *mac, size_t offset,
+ 	if (!skb)
+ 		return -ENOMEM;
+ 	skb_put_data(skb, mac->join_packet + offset, bytes);
++	mt6797_mac_hide_ft(skb);
+ 	memset(IEEE80211_SKB_RXCB(skb), 0, sizeof(struct ieee80211_rx_status));
+ 	IEEE80211_SKB_RXCB(skb)->band = mac->join_chan_band;
+ 	IEEE80211_SKB_RXCB(skb)->freq = mac->join_chan_freq;
+diff --git a/drivers/net/wireless/mediatek/mt6797/join.c b/drivers/net/wireless/mediatek/mt6797/join.c
+index b8cddec..38239f9 100644
+--- a/drivers/net/wireless/mediatek/mt6797/join.c
++++ b/drivers/net/wireless/mediatek/mt6797/join.c
+@@ -450,9 +450,10 @@ static bool mt6797_join_rsn_capabilities(const u8 *capabilities)
+ 	return value == 0 || value == 0x000c;
+ }
+ 
+-/* The same body with management frame protection: the AKM PSK, PSK-SHA256 or
+- * SAE, the capable bit and perhaps the required one, then optionally at most
+- * one PMKID, and optionally BIP-CMAC-128 as the group management cipher.
++/* The same body with another AKM or management frame protection: PSK,
++ * PSK-SHA256, SAE, or fast transition with PSK or SAE; the capable bit and
++ * perhaps the required one; then optionally at most one PMKID, and optionally
++ * BIP-CMAC-128 as the group management cipher.
+  */
+ static bool mt6797_join_rsn_mfp(const u8 *body, unsigned int bytes)
+ {
+@@ -464,7 +465,7 @@ static bool mt6797_join_rsn_mfp(const u8 *body, unsigned int bytes)
+ 	akm = body[17];
+ 	capabilities = mt6797_join_le16(body + 18);
+ 	/* SAE without protection is the access point's to refuse. */
+-	if ((akm != 2 && akm != 6 && akm != 8) || (akm != 8 && !(capabilities & 0x0080)) ||
++	if ((akm != 2 && akm != 4 && akm != 6 && akm != 8 && akm != 9) ||
+ 	    (capabilities & ~0x00ccU))
+ 		return false;
+ 	if (bytes == 20)
+@@ -550,6 +551,9 @@ static bool mt6797_mac_join_frame(struct mt6797_mac *mac, struct sk_buff *skb)
+ 		mac->join_sae_sent = transaction;
+ 		return true;
+ 	}
++	/* Fast transition: the elements are the supplicant's. */
++	if (subtype == 11 && mt6797_join_le16(f + 24) == WLAN_AUTH_FT)
++		return mt6797_join_le16(f + 26) == 1;
+ 	if (subtype == 11)
+ 		return n == 30 && !mt6797_join_le16(f + 24) &&
+ 	 mt6797_join_le16(f + 26) == 1 && !mt6797_join_le16(f + 28);
+@@ -606,11 +610,9 @@ static bool mt6797_mac_join_frame(struct mt6797_mac *mac, struct sk_buff *skb)
+ 			ie += 2 + f[ie + 1];
+ 			continue;
+ 		}
+-		/* No other HT, no VHT, fast-transition or WMM negotiation here. */
++		/* No other HT, no VHT or WMM negotiation here. */
+ 		if (f[ie] == WLAN_EID_HT_CAPABILITY ||
+ 		    f[ie] == WLAN_EID_VHT_CAPABILITY ||
+-		    f[ie] == WLAN_EID_MOBILITY_DOMAIN ||
+-		    f[ie] == WLAN_EID_FAST_BSS_TRANSITION ||
+ 		    (f[ie] == WLAN_EID_VENDOR_SPECIFIC && f[ie + 1] >= 4 &&
+ 		     f[ie + 2] == 0 && f[ie + 3] == 0x50 && f[ie + 4] == 0xf2 &&
+ 		     f[ie + 5] == 2)) {
+diff --git a/drivers/net/wireless/mediatek/mt6797/mac-priv.h b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+index 2364cde..669a51b 100644
+--- a/drivers/net/wireless/mediatek/mt6797/mac-priv.h
++++ b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+@@ -919,6 +919,7 @@ void mt6797_rx_reorder_drop(struct mt6797_mac *mac);
+ 
+ int mt6797_mfp_rx(struct mt6797_mac *mac, size_t bytes, struct sk_buff_head *received);
+ unsigned int mt6797_mac_group_keys_up(const struct mt6797_mac *mac);
++void mt6797_mac_hide_ft(struct sk_buff *skb);
+ int mt6797_ccmp_queue_rx(struct mt6797_mac *mac, size_t bytes,
+ 			 struct sk_buff_head *received);
+ 
+diff --git a/drivers/net/wireless/mediatek/mt6797/main.c b/drivers/net/wireless/mediatek/mt6797/main.c
+index 64decd2..c3ce501 100644
+--- a/drivers/net/wireless/mediatek/mt6797/main.c
++++ b/drivers/net/wireless/mediatek/mt6797/main.c
+@@ -641,6 +641,47 @@ static bool mt6797_mac_finish_scan(struct mt6797_mac *mac, int *status,
+ 	return true;
+ }
+ 
++static bool fast_transition;
++module_param(fast_transition, bool, 0644);
++MODULE_PARM_DESC(fast_transition, "Show access points' fast transition (802.11r); a roam then needs frames sent off the channel, which this driver has not");
++
++/* Take the mobility domain out of a beacon or probe response whose network
++ * also has an AKM without fast transition, so that the supplicant chooses that
++ * one. With fast transition it would authenticate to the next access point
++ * while connected to this one, and never leave it.
++ */
++void mt6797_mac_hide_ft(struct sk_buff *skb)
++{
++	const size_t fixed = 24 + 12;
++	const u8 *rsn, *mde;
++	unsigned int pairwise, akms, i, at;
++
++	if (fast_transition || skb->len < fixed)
++		return;
++	rsn = cfg80211_find_ie(WLAN_EID_RSN, skb->data + fixed, skb->len - fixed);
++	mde = cfg80211_find_ie(WLAN_EID_MOBILITY_DOMAIN, skb->data + fixed, skb->len - fixed);
++	if (!rsn || !mde || rsn[1] < 10)
++		return;
++	pairwise = get_unaligned_le16(rsn + 8);
++	at = 10 + 4 * pairwise;
++	if (pairwise > 16 || at + 2 > rsn[1] + 2)
++		return;
++	akms = get_unaligned_le16(rsn + at);
++	at += 2;
++	for (i = 0; i < akms && at + 4 <= rsn[1] + 2; i++, at += 4) {
++		const u8 *akm = rsn + at;
++		size_t offset = mde - skb->data, bytes = mde[1] + 2;
++
++		if (akm[0] || akm[1] != 0x0f || akm[2] != 0xac ||
++		    (akm[3] != 2 && akm[3] != 6 && akm[3] != 8))
++			continue;
++		memmove(skb->data + offset, skb->data + offset + bytes,
++			skb->len - offset - bytes);
++		skb_trim(skb, skb->len - bytes);
++		return;
++	}
++}
++
+ static int mt6797_mac_scan_packet(struct mt6797_mac *mac, size_t bytes,
+ 				  u64 deadline, bool *done,
+ 				  struct sk_buff_head *received)
+@@ -719,6 +760,7 @@ static int mt6797_mac_scan_packet(struct mt6797_mac *mac, size_t bytes,
+ 	if (!skb)
+ 		return -ENOMEM;
+ 	skb_put_data(skb, packet + frame.offset, frame.bytes);
++	mt6797_mac_hide_ft(skb);
+ 	status = IEEE80211_SKB_RXCB(skb);
+ 	memset(status, 0, sizeof(*status));
+ 	status->band = channel->band;
+@@ -835,6 +877,7 @@ bool mt6797_mac_online_scan_frame(struct mt6797_mac *mac,
+ 	if (!skb)
+ 		return false;
+ 	skb_put_data(skb, mac->join_packet + frame->offset, frame->bytes);
++	mt6797_mac_hide_ft(skb);
+ 	status = IEEE80211_SKB_RXCB(skb);
+ 	memset(status, 0, sizeof(*status));
+ 	status->band = channel->band;
+-- 
+2.47.3
+
