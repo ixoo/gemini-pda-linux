@@ -19,13 +19,17 @@ system. What works and what doesn't, the device facts and the safety rules are i
 
 | Path | What it is |
 | --- | --- |
-| [patches/](patches) | The patches. `series` is their order; `series-a53-station` is the set that the released kernel uses |
+| [patches/](patches) | The patches. `series` is their order; `series-a53-release` is the set that the released kernel uses: `series-a53-station` and the modem |
 | [configs/](configs) | Kernel settings, as fragments |
 | [kernel/manifest.json](kernel/manifest.json) | The pinned Linux version, and the profiles: which patches and fragments make which kernel |
 | [scripts/](scripts) | The build and its checks |
 
 Most profiles belong to finished experiments. The current ones are `mt6797-a53-release`, the released
-kernel, and `mt6797-a53-station-dvfs`, the same with debugging on.
+kernel, and `mt6797-a53-station-dvfs`, the same with debugging on and without the modem.
+
+The released kernel has a driver for the modem of the Gemini 4G (X25). It stays off until the system registers
+the unit's own calibration. [The modem notes](docs/MODEM_BRINGUP.md) say how it works, where the driver comes from
+and what was tested.
 
 ## Build it
 
