@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:54:57 +0100
+Subject: [PATCH] wifi: mt6797: log the interrupt counts ever more rarely
+
+The counts went to the log every 1024 passes: 14000 lines in an hour of
+load. Log them at powers of two instead.
+
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+---
+ drivers/net/wireless/mediatek/mt6797/join.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/join.c b/drivers/net/wireless/mediatek/mt6797/join.c
+index d5384c5..03c6bdf 100644
+--- a/drivers/net/wireless/mediatek/mt6797/join.c
++++ b/drivers/net/wireless/mediatek/mt6797/join.c
+@@ -3189,7 +3189,8 @@ unlock:
+ 			mac->irq_abnormal += !!(whisr & BIT(6));
+ 			mac->irq_none += !whisr;
+ 			mac->irq_found += mac->join_pass_found;
+-			if (!(mac->irq_passes % 1024))
++			/* Ever rarer: every 1024th filled the log under load. */
++			if (mac->irq_passes >= 1024 && is_power_of_2(mac->irq_passes))
+ 				dev_info(wiphy_dev(mac->hw->wiphy),
+ 					 "WLAN interrupt reasons: passes=%u tx=%u rx=%u d2h=%u abnormal=%u none=%u found=%u held=%u\n",
+ 					 mac->irq_passes, mac->irq_tx, mac->irq_rx,
+-- 
+2.47.3
+
