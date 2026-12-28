@@ -1,0 +1,439 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:54:57 +0100
+Subject: [PATCH] wifi: mt6797: carry data on networks without encryption
+
+mac80211 authorizes the station of an open network without a key, but the
+data phase only began with the group key's credit, so a join was refused.
+
+Begin it when the port opens, for a network with neither an RSN element
+nor the privacy bit. Send data as native 802.11 frames with our own
+header, for the same reason as the handshake, and accept clear frames in
+receive, dropping repeated ones by the retry bit and sequence number. A
+network with encryption never takes this path, and recordings of its
+traffic show no clear data.
+
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+---
+ drivers/net/wireless/mediatek/mt6797/data.c     | 82 ++++++++++++++++++++++-
+ drivers/net/wireless/mediatek/mt6797/hif.c      | 25 ++++---
+ drivers/net/wireless/mediatek/mt6797/hif.h      |  2 +-
+ drivers/net/wireless/mediatek/mt6797/join.c     | 20 ++++--
+ drivers/net/wireless/mediatek/mt6797/mac-priv.h |  7 +-
+ drivers/net/wireless/mediatek/mt6797/main.c     | 42 +++++++++++-
+ drivers/net/wireless/mediatek/mt6797/mcu.h      | 18 +++--
+ 7 files changed, 172 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/data.c b/drivers/net/wireless/mediatek/mt6797/data.c
+index f21861d..5e4b743 100644
+--- a/drivers/net/wireless/mediatek/mt6797/data.c
++++ b/drivers/net/wireless/mediatek/mt6797/data.c
+@@ -1169,7 +1169,8 @@ void mt6797_ccmp_withdraw(struct mt6797_mac *mac)
+ static bool mt6797_ccmp_rx_ready(struct mt6797_mac *mac)
+ {
+ 	return !mac->ccmp_closed && mac->ccmp_rx.active && mac->ccmp_rx.authorized &&
+-	       mac->ccmp_decap && rcu_access_pointer(mac->ccmp_sta) && mac->ccmp_ptk &&
++	       mac->ccmp_decap && rcu_access_pointer(mac->ccmp_sta) &&
++	       (mac->ccmp_ptk || mac->join_unencrypted) &&
+ 	       !mac->closing && !mac->first_error &&
+ 	       !mac->join_retired && mac->join_data_phase && !mac->join_data_ended &&
+ 	       mac->native_diag_state == MT6797_ND_ACTIVE;
+@@ -1358,6 +1359,67 @@ static bool mt6797_ccmp_rekey_request(struct mt6797_mac *mac, size_t bytes,
+ 	return true;
+ }
+ 
++/* A clear data frame of a network without encryption, as Ethernet: the shape of
++ * the clear EAPOL frame (mt6797_eapol_rx_gate), of any type but EAPOL, to this
++ * station or to a group. A frame that claims a cipher or is protected is never
++ * taken. Without a PN, a repeat is known by its retry bit and sequence.
++ */
++static bool mt6797_open_rx_check(const unsigned char *packet, size_t bytes,
++				 unsigned char channel, const unsigned char own[6],
++				 const unsigned char ap[6], u16 *last, size_t slots,
++				 struct mt6797_ccmp_rx *out, bool *duplicate)
++{
++	unsigned int groups, fc, i, seq, slot;
++	const unsigned char *f;
++	bool to_own = true, from_own = true;
++	size_t offset = 32;
++
++	*duplicate = false;
++	if (bytes < 48 || bytes > MT6797_HIF_RX_MAX_PACKET ||
++	    mt6797_join_le16(packet) != bytes ||
++	    (mt6797_join_le16(packet + 2) >> 13) != 2 || packet[5] != channel ||
++	    (packet[6] & 0xbf) != 0x8e || (packet[7] & 3) || (packet[9] & 0xf0) ||
++	    !mt6797_ccmp_rx_status_ok(mt6797_join_le16(packet + 10)))
++		return false;
++	groups = (mt6797_join_le16(packet + 2) >> 9) & 15;
++	if (!(groups & 8))
++		return false;
++	offset += (groups & 1 ? 16 : 0) + (groups & 2 ? 8 : 0) + (groups & 4 ? 24 : 0) +
++		  (packet[6] & 0x40 ? 2 : 0);
++	if (offset > bytes || bytes - offset <= 14)
++		return false;
++	/* Data or QoS data from the access point; retry and more-data may vary. */
++	fc = mt6797_join_le16(packet + 16);
++	if ((fc & ~(0x2800U | MT6797_CCMP_RX_QOS_BIT)) != 0x0208 ||
++	    (mt6797_join_le16(packet + 24) & 15) ||
++	    ((fc & MT6797_CCMP_RX_QOS_BIT) && (packet[26] & 0x80)))
++		return false;
++	f = packet + offset;
++	for (i = 0; i < 6; i++) {
++		if (packet[18 + i] != ap[i])
++			return false;
++		to_own &= f[i] == own[i];
++		from_own &= f[6 + i] == own[i];
++	}
++	if (from_own || (f[6] & 1) || (!to_own && !(f[0] & 1)) ||
++	    (((unsigned int)f[12] << 8) | f[13]) < 0x0600 ||
++	    (f[12] == 0x88 && f[13] == 0x8e))
++		return false;
++	seq = mt6797_join_le16(packet + 24);
++	slot = to_own ? packet[9] & 15 : slots - 1;
++	if (slot >= slots || (to_own && slot == slots - 1))
++		return false;
++	/* Sequence control has a zero fragment number, so 1 is never one. */
++	if ((fc & 0x0800) && last[slot] == seq) {
++		*duplicate = true;
++		return false;
++	}
++	last[slot] = seq;
++	out->offset = offset;
++	out->bytes = bytes - offset;
++	return true;
++}
++
+ /* Caller holds the MAC mutex and has already admitted this ACTIVE RX. */
+ static int mt6797_ccmp_deliver_rx(struct mt6797_mac *mac, size_t bytes,
+ 				  struct sk_buff_head *received)
+@@ -1375,6 +1437,24 @@ static int mt6797_ccmp_deliver_rx(struct mt6797_mac *mac, size_t bytes,
+ 	skb = dev_alloc_skb(bytes);
+ 	if (!skb)
+ 		return -ENOMEM;
++	if (mac->join_unencrypted) {
++		bool duplicate;
++
++		if (!mt6797_open_rx_check(mac->join_packet, bytes, mac->join_chan_number,
++					  mac->hw->wiphy->perm_addr, mac->join_ap,
++					  mac->join_open_rx_last,
++					  ARRAY_SIZE(mac->join_open_rx_last),
++					  &view, &duplicate)) {
++			if (!duplicate)
++				mt6797_ccmp_rx_refused(mac, bytes);
++			dev_kfree_skb(skb);
++			return 0;
++		}
++		rx_flags = RX_FLAG_8023 | RX_FLAG_NO_SIGNAL_VAL;
++		if (!(mac->join_packet[view.offset] & 1))
++			mac->join_pump_active_ns = ktime_get_ns();
++		goto checked;
++	}
+ 	if (!mt6797_ccmp_rx_check(mac->join_packet, bytes, &mac->ccmp_rx, false, &view)) {
+ 		if (mac->ccmp_gtk && mac->join_key_group == 1 &&
+ 		    mac->ccmp_gtk_rx.key_id == mac->join_group_key_id &&
+diff --git a/drivers/net/wireless/mediatek/mt6797/hif.c b/drivers/net/wireless/mediatek/mt6797/hif.c
+index 030df93..c035120 100644
+--- a/drivers/net/wireless/mediatek/mt6797/hif.c
++++ b/drivers/net/wireless/mediatek/mt6797/hif.c
+@@ -106,8 +106,11 @@ mt6797_join_prepare_security(struct mt6797_normal_transaction *t,
+ 	if (t->phase != MT6797_NORMAL_NVRAM_SUBMITTED || !t->used_sequences ||
+ 	    !t->tc4_limit || t->tc4_limit > 0xffffU || t->tc4_free > t->tc4_limit)
+ 		return mt6797_normal_abort(t);
+-	if (!(native ? mt6797_join_tx_eapol_descriptor : mt6797_join_tx_security_descriptor)
+-	    (frame, bytes, wlan, pid, lifetime_ms, attempt_count, descriptor, &pages))
++	if (!(native ?
++	      mt6797_join_tx_native_descriptor(frame, bytes, wlan, pid, lifetime_ms,
++					       attempt_count, false, true, descriptor, &pages) :
++	      mt6797_join_tx_security_descriptor(frame, bytes, wlan, pid, lifetime_ms,
++						 attempt_count, descriptor, &pages)))
+ 		return -EINVAL;
+ 	return mt6797_join_prepare_frame(t, descriptor, frame, bytes, pages,
+ 					 output, capacity, command);
+@@ -123,7 +126,7 @@ static inline int
+ mt6797_join_prepare_data_report(struct mt6797_normal_transaction *t,
+ 				const unsigned char *frame, size_t bytes,
+ 				unsigned char wlan, unsigned char pid,
+-				bool status_report,
++				bool status_report, bool native,
+ 				unsigned int lifetime_ms, unsigned int attempt_count,
+ 				unsigned char *output, size_t capacity,
+ 				struct mt6797_hif_command *command)
+@@ -142,9 +145,13 @@ mt6797_join_prepare_data_report(struct mt6797_normal_transaction *t,
+ 	    !t->tc4_limit || t->tc4_limit > 0xffffU || t->tc4_free > t->tc4_limit ||
+ 	    !t->tc1_limit || t->tc1_free > t->tc1_limit)
+ 		return mt6797_normal_abort(t);
+-	if (!mt6797_join_tx_data_descriptor_report(frame, bytes, wlan, pid,
+-						   status_report, lifetime_ms,
+-						   attempt_count, descriptor, &pages))
++	if (!(native ?
++	      mt6797_join_tx_native_descriptor(frame, bytes, wlan, pid, lifetime_ms,
++					       attempt_count, true, status_report,
++					       descriptor, &pages) :
++	      mt6797_join_tx_data_descriptor_report(frame, bytes, wlan, pid,
++						    status_report, lifetime_ms,
++						    attempt_count, descriptor, &pages)))
+ 		return -EINVAL;
+ 	if (t->tc1_free < pages)
+ 		return -ENOSPC;
+@@ -174,7 +181,7 @@ mt6797_join_prepare_data(struct mt6797_normal_transaction *t,
+ 			 unsigned char *output, size_t capacity,
+ 			 struct mt6797_hif_command *command)
+ {
+-	return mt6797_join_prepare_data_report(t, frame, bytes, wlan, pid, true,
++	return mt6797_join_prepare_data_report(t, frame, bytes, wlan, pid, true, false,
+ 					       lifetime_ms, attempt_count, output,
+ 					       capacity, command);
+ }
+@@ -2052,7 +2059,7 @@ EXPORT_SYMBOL_GPL(mt6797_hif_send_security);
+ 
+ int mt6797_hif_send_data_report(struct mt6797_hif *hif, const u8 *frame,
+ 				size_t frame_bytes, u8 wlan, u8 pid,
+-				bool status_report,
++				bool status_report, bool native,
+ 				unsigned int lifetime_ms, unsigned int attempt_count,
+ 				const struct mt6797_tx_rate *rate, u64 deadline_ns)
+ {
+@@ -2071,7 +2078,7 @@ int mt6797_hif_send_data_report(struct mt6797_hif *hif, const u8 *frame,
+ 		goto unlock;
+ 	}
+ 	error = mt6797_join_prepare_data_report(&hif->normal, frame, frame_bytes,
+-						wlan, pid, status_report,
++						wlan, pid, status_report, native,
+ 						lifetime_ms, attempt_count,
+ 						hif->scratch, sizeof(hif->scratch),
+ 						&command);
+diff --git a/drivers/net/wireless/mediatek/mt6797/hif.h b/drivers/net/wireless/mediatek/mt6797/hif.h
+index 3fdd8dc..20b72da 100644
+--- a/drivers/net/wireless/mediatek/mt6797/hif.h
++++ b/drivers/net/wireless/mediatek/mt6797/hif.h
+@@ -295,7 +295,7 @@ void mt6797_hif_set_data_bw40(struct mt6797_hif *hif, bool bw40);
+ /* rate: this frame's rate over the fixed one, or NULL. */
+ int mt6797_hif_send_data_report(struct mt6797_hif *hif, const u8 *frame,
+ 				size_t frame_bytes, u8 wlan, u8 pid,
+-				bool status_report,
++				bool status_report, bool native,
+ 				unsigned int lifetime_ms, unsigned int attempt_count,
+ 				const struct mt6797_tx_rate *rate, u64 deadline_ns);
+ int mt6797_hif_send_security(struct mt6797_hif *hif, const u8 *frame,
+diff --git a/drivers/net/wireless/mediatek/mt6797/join.c b/drivers/net/wireless/mediatek/mt6797/join.c
+index 1954949..9f384e1 100644
+--- a/drivers/net/wireless/mediatek/mt6797/join.c
++++ b/drivers/net/wireless/mediatek/mt6797/join.c
+@@ -10,8 +10,8 @@ module_param_named(eapol_80211, mt6797_eapol_80211, uint, 0644);
+ MODULE_PARM_DESC(eapol_80211,
+ 		 "send handshake frames with our own 802.11 header (default 1), not the firmware's");
+ 
+-/* A handshake frame as plain 802.11 data to the access point. Returns its length. */
+-static size_t mt6797_join_eapol_frame(struct mt6797_mac *mac, const struct sk_buff *skb,
++/* A frame as plain, unprotected 802.11 data to the access point. Returns its length. */
++static size_t mt6797_join_native_frame(struct mt6797_mac *mac, const struct sk_buff *skb,
+ 				      unsigned int hl)
+ {
+ 	u8 *f = mac->join_eth;
+@@ -705,6 +705,7 @@ static void mt6797_mac_join_rearm(struct mt6797_mac *mac)
+ 	mac->join_deauth_status = 0;
+ 	mac->join_cleanup_stage = 0;
+ 	mac->join_rsn = false;
++	mac->join_unencrypted = false;
+ 	mac->join_key_pairwise = 0;
+ 	mac->join_key_group = 0;
+ 	mac->join_key_pairwise_submitted = false;
+@@ -1505,6 +1506,11 @@ static int mt6797_mac_join_cleanup_step(struct mt6797_mac *mac)
+ 	}
+ 	if (mac->join_cleanup_stage > 3 || mac->sequence > 253)
+ 		return -ENOSPC;
++	/* No key was installed, so none is removed. */
++	if (mac->join_unencrypted) {
++		mac->join_key_pairwise = 0;
++		mac->join_key_group = 0;
++	}
+ 	/* A released privilege submits no command and consumes no new page. */
+ 	if (mac->join_cleanup_stage == 1 &&
+ 	    mac->join_channel_released && mac->join_key_pairwise != 1 &&
+@@ -2420,10 +2426,16 @@ select_more:
+ 						mac->tx_sample_counter = 0;
+ 						mac->tx_report_ns = ktime_get_ns();
+ 					}
++					/* The firmware's own header lacks ToDS without keys. */
++					native = mac->join_unencrypted;
++					if (native) {
++						eth_bytes = mt6797_join_native_frame(mac, skb, hl);
++						pages = (MT6797_JOIN_TX_DESC_BYTES + eth_bytes + 127) / 128;
++					}
+ 					ret = mt6797_hif_send_data_report(mac->hif, mac->join_eth,
+ 									  eth_bytes, 1,
+ 									  sample ? mac->join_pid : 0,
+-									  sample,
++									  sample, native,
+ 									  500, MT6797_TX_ATTEMPTS_DATA,
+ 									  per_frame,
+ 									  deadline);
+@@ -2438,7 +2450,7 @@ select_more:
+ 					 MT6797_JOIN_EAPOL_HDR_BYTES + skb->len - hl <=
+ 					 sizeof(mac->join_eth);
+ 				if (native) {
+-					eth_bytes = mt6797_join_eapol_frame(mac, skb, hl);
++					eth_bytes = mt6797_join_native_frame(mac, skb, hl);
+ 					pages = (MT6797_JOIN_TX_DESC_BYTES + eth_bytes + 127) / 128;
+ 				}
+ 				ret = mt6797_hif_send_security(mac->hif, mac->join_eth, eth_bytes,
+diff --git a/drivers/net/wireless/mediatek/mt6797/mac-priv.h b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+index dd0b030..1607ae1 100644
+--- a/drivers/net/wireless/mediatek/mt6797/mac-priv.h
++++ b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+@@ -658,9 +658,14 @@ struct mt6797_mac {
+ 		 * submitted with credit returned, 2 removed. No key material is kept.
+ 		 */
+ 		bool join_rsn;
++		/* Data phase of a network without encryption: no key exists, and
++		 * join_key_pairwise and join_key_group stand at 1 for its length.
++		 */
++		bool join_unencrypted;
++		u16 join_open_rx_last[MT6797_CCMP_RX_TIDS + 1];
+ 		unsigned int join_key_pairwise, join_key_group;
+ 		u8 join_group_key_id;
+-		u8 join_eth[MT6797_JOIN_ETH_MAX_BYTES] __aligned(2);
++		u8 join_eth[MT6797_JOIN_NATIVE_MAX_BYTES] __aligned(2);
+ 		/* Phase C3: after the group key's credit the channel privilege is
+ 		 * released (the vendor releases it after the join) and the lifetime
+ 		 * enters one bounded data phase: at most MT6797_JOIN_DATA_BUDGET_MS, or
+diff --git a/drivers/net/wireless/mediatek/mt6797/main.c b/drivers/net/wireless/mediatek/mt6797/main.c
+index 13300b5..30ad4e7 100644
+--- a/drivers/net/wireless/mediatek/mt6797/main.c
++++ b/drivers/net/wireless/mediatek/mt6797/main.c
+@@ -2121,6 +2121,40 @@ void mt6797_mac_join_await(struct mt6797_mac *mac, bool teardown)
+ 	}
+ }
+ 
++/* The port of a network without encryption opened: start its data phase, as the
++ * group key's credit does otherwise. mac80211 authorizes a station only when no
++ * key is needed or the keys are in, so an encrypted network that has none here
++ * is refused: neither its RSN element nor its privacy bit may be set.
++ */
++static int mt6797_mac_open_start(struct mt6797_mac *mac, struct ieee80211_vif *vif,
++				 struct ieee80211_sta *sta)
++{
++	unsigned int i;
++	int ret;
++
++	if (mac->join_rsn || vif->bss_conf.assoc_capability & WLAN_CAPABILITY_PRIVACY ||
++	    mac->join_key_pairwise || mac->join_key_group ||
++	    mac->join_key_pairwise_submitted || mac->join_key_group_submitted ||
++	    mac->ccmp_ptk_attempted || mac->ccmp_gtk_attempted ||
++	    mac->ccmp_gtk_deferred || !mac->join_running)
++		return -EOPNOTSUPP;
++	ret = mt6797_mac_join_release_channel(mac);
++	if (!ret) {
++		for (i = 0; i < ARRAY_SIZE(mac->join_open_rx_last); i++)
++			mac->join_open_rx_last[i] = 1;
++		mac->join_unencrypted = true;
++		mac->join_key_pairwise = 1;
++		mac->join_key_group = 1;
++		mac->ccmp_rx.active = true;
++		rcu_assign_pointer(mac->ccmp_sta, sta);
++		schedule_delayed_work(&mac->join_work, 0);
++		mt6797_mac_join_send_ps(mac);
++	}
++	dev_info(wiphy_dev(mac->hw->wiphy),
++		 "one-shot WLAN unencrypted data phase: status=%d\n", ret);
++	return ret;
++}
++
+ static int mt6797_mac_sta_state(struct ieee80211_hw *hw,
+ 				struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+ 				enum ieee80211_sta_state old,
+@@ -2267,6 +2301,8 @@ static int mt6797_mac_sta_state(struct ieee80211_hw *hw,
+ 		    mac->join_sta_active && mac->join_bss_configured &&
+ 		    !mac->join_retired && !mac->closing && !mac->first_error)
+ 			ret = 0;
++		if (!ret && !mac->ccmp_closed && !mac->ccmp_rx.active)
++			ret = mt6797_mac_open_start(mac, vif, sta);
+ 		current_sta = rcu_dereference_protected(mac->ccmp_sta,
+ 							lockdep_is_held(&mac->mutex));
+ 		if (!ret && !mac->ccmp_closed && mac->ccmp_rx.active &&
+@@ -2407,10 +2443,11 @@ static void mt6797_mac_tx(struct ieee80211_hw *hw,
+ 	 * reported. Anything else below the admission is freed unsent.
+ 	 */
+ 	if (skb->len >= sizeof(header) && skb->len <= sizeof(header) + 1500 &&
+-	    IEEE80211_SKB_CB(skb)->control.hw_key &&
++	    (IEEE80211_SKB_CB(skb)->control.hw_key || READ_ONCE(mac->join_unencrypted)) &&
+ 	    !skb_copy_bits(skb, 0, header, sizeof(header)) &&
+ 	    mt6797_mac_tx_hdrlen(header, &hl) &&
+-	    (mt6797_join_le16(header) & ~(0x0800U | MT6797_JOIN_TX_QOS_BIT)) == 0x4108 &&
++	    (mt6797_join_le16(header) & ~(0x0800U | MT6797_JOIN_TX_QOS_BIT)) ==
++	    (IEEE80211_SKB_CB(skb)->control.hw_key ? 0x4108 : 0x0108) &&
+ 	    !mt6797_join_qos_tid_refused(mac, skb, header, hl) &&
+ 	    !memcmp(header + hl, llc_eapol, 6) &&
+ 	    (header[hl + 6] == 0x88 && header[hl + 7] == 0x8e) ==
+@@ -2421,6 +2458,7 @@ static void mt6797_mac_tx(struct ieee80211_hw *hw,
+ 		if (mac->join_open && mac->join_data_phase && !mac->join_data_ended &&
+ 		    mac->ccmp_tx_ready &&
+ 		    IEEE80211_SKB_CB(skb)->control.hw_key == mac->ccmp_ptk &&
++		    (mac->ccmp_ptk || mac->join_unencrypted) &&
+ 		    mac->join_key_pairwise == 1 && mac->join_key_group == 1 &&
+ 		    !mac->join_deauth_done &&
+ 		    skb_queue_len(&mac->join_queue) < MT6797_JOIN_DATA_TX_QUEUE &&
+diff --git a/drivers/net/wireless/mediatek/mt6797/mcu.h b/drivers/net/wireless/mediatek/mt6797/mcu.h
+index 2efff65..dd8ab5f 100644
+--- a/drivers/net/wireless/mediatek/mt6797/mcu.h
++++ b/drivers/net/wireless/mediatek/mt6797/mcu.h
+@@ -778,13 +778,17 @@ mt6797_join_tx_security_descriptor(const unsigned char *frame, size_t bytes,
+  * ath11k acknowledges the frame and drops it, and the handshake times out.
+  * A plain data frame, ToDS and nothing else, 24 bytes of header, then the
+  * SNAP header. The sequence number is the caller's, as for management.
++ * With `data`, any frame of a network without encryption, whose keys never
++ * come: on the TC1 pool, with a PID only if its status is wanted.
+  */
++#define MT6797_JOIN_NATIVE_MAX_BYTES (24U + 8U + 1500U)
+ #define MT6797_JOIN_EAPOL_HDR_BYTES 24U
+ 
+ static inline bool
+-mt6797_join_tx_eapol_descriptor(const unsigned char *frame, size_t bytes,
++mt6797_join_tx_native_descriptor(const unsigned char *frame, size_t bytes,
+ 				unsigned char wlan, unsigned char pid,
+ 				unsigned int lifetime_ms, unsigned int attempt_count,
++				bool data, bool status_report,
+ 				unsigned char output[MT6797_JOIN_TX_DESC_BYTES],
+ 				unsigned int *pages)
+ {
+@@ -792,13 +796,13 @@ mt6797_join_tx_eapol_descriptor(const unsigned char *frame, size_t bytes,
+ 	unsigned int sequence, lifetime, total, count, i;
+ 
+ 	if (!frame || !output || !pages ||
+-	    bytes < MT6797_JOIN_EAPOL_HDR_BYTES + 8 + 4 || bytes > 1518 ||
+-	    wlan > 30 || !pid || pid > 127 || !lifetime_ms || lifetime_ms > 10000 ||
++	    bytes < MT6797_JOIN_EAPOL_HDR_BYTES + 8 + 4 || bytes > MT6797_JOIN_NATIVE_MAX_BYTES ||
++	    wlan > 30 || (status_report ? (!pid || pid > 127) : (pid || !data)) || !lifetime_ms || lifetime_ms > 10000 ||
+ 	    !attempt_count || attempt_count > 30)
+ 		return false;
+ 	if (mt6797_join_le16(frame) != 0x0108 || (frame[4] & 1) || (frame[10] & 1) ||
+ 	    (frame[22] & 15) || frame[24] != 0xaa || frame[25] != 0xaa ||
+-	    frame[30] != 0x88 || frame[31] != 0x8e)
++	    (!data && (frame[30] != 0x88 || frame[31] != 0x8e)))
+ 		return false;
+ 	sequence = mt6797_join_le16(frame + 22) >> 4;
+ 	lifetime = (lifetime_ms * 1000U / 1024U) >> 5;
+@@ -810,7 +814,7 @@ mt6797_join_tx_eapol_descriptor(const unsigned char *frame, size_t bytes,
+ 	count = attempt_count << 11;
+ 	d[0] = total; d[1] = total >> 8;
+ 	d[2] = (MT6797_JOIN_TX_DESC_BYTES + MT6797_JOIN_EAPOL_HDR_BYTES + 6) / 2;
+-	d[3] = 0x88; /* TC4: MCU port, queue 1. */
++	d[3] = data ? 1U << 3 : 0x88; /* TC1: LMAC port 0, queue 1. TC4: MCU port, queue 1. */
+ 	d[4] = wlan;
+ 	d[5] = 0xcc; /* Long descriptor, native 802.11, 24-byte header. */
+ 	d[7] = 1U << 2; /* Own-MAC 1. */
+@@ -819,7 +823,9 @@ mt6797_join_tx_eapol_descriptor(const unsigned char *frame, size_t bytes,
+ 	d[11] = 0x80; /* Fixed rate enabled, zero power offset. */
+ 	d[12] = count; d[13] = count >> 8;
+ 	d[14] = sequence; d[15] = (sequence >> 8) | 0x80;
+-	d[20] = pid; d[21] = 2; /* TX status to MCU. */
++	if (status_report) {
++		d[20] = pid; d[21] = 2; /* TX status to MCU. */
++	}
+ 	d[26] = (0x4bU << 2) & 255; d[27] = (0x4bU << 2) >> 8;
+ 	for (i = 0; i < MT6797_JOIN_TX_DESC_BYTES; i++)
+ 		output[i] = d[i];
+-- 
+2.47.3
+
