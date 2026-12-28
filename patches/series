@@ -1094,3 +1094,6 @@ v7.4/1083-phy-mediatek-mt6797-tphy-optionally-keep-the-left-po.patch
 v7.4/1084-net-wwan-mt6797-ccci-restore-AP-CLDMA-after-system-r.patch
 v7.4/1085-soc-mediatek-mt6797-md1-share-INFRACFG-with-CONSYS.patch
 v7.4/1086-phy-mediatek-mt6797-tphy-switch-the-left-port-to-UAR.patch
+v7.4/1087-wifi-mt6797-join-access-points-on-radar-channels.patch
+v7.4/1088-wifi-mt6797-renew-the-group-key-on-a-running-link.patch
+v7.4/1089-wifi-mt6797-send-at-once-on-a-quiet-link.patch
