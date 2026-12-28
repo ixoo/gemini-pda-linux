@@ -1086,3 +1086,5 @@ v7.4/1075-wifi-mt6797-support-WPA3-Personal-and-management-fra.patch
 v7.4/1076-wifi-mt6797-keep-the-link-usable-after-a-roam.patch
 v7.4/1077-wifi-mt6797-ignore-a-request-repeated-as-its-answer-.patch
 v7.4/1078-wifi-mt6797-join-networks-that-offer-fast-transition.patch
+v7.4/1079-wifi-mt6797-join-access-points-on-radar-channels.patch
+v7.4/1080-wifi-mt6797-send-at-once-on-a-quiet-link.patch
