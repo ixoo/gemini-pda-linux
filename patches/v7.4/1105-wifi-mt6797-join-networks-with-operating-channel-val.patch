@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:25:43 +0100
+Subject: [PATCH] wifi: mt6797: join networks with operating channel validation
+
+With management frame protection on, iwd agrees to operating channel
+validation (OCV) if the access point offers it, and sets bit 14 of the RSN
+capabilities in its association request. The driver refused that element,
+which ended the join with -22 and restarted the WLAN at every attempt. A
+phone's hotspot that offers OCV could not be joined at all.
+
+Accept the bit. The supplicant does the validation itself, in the
+handshake. Requests that were accepted before are not affected.
+
+Signed-off-by: Vasilis Papavasiliou <29783971+v-pap@users.noreply.github.com>
+---
+ drivers/net/wireless/mediatek/mt6797/join.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/join.c b/drivers/net/wireless/mediatek/mt6797/join.c
+index cdaaab4..67c7ec4 100644
+--- a/drivers/net/wireless/mediatek/mt6797/join.c
++++ b/drivers/net/wireless/mediatek/mt6797/join.c
+@@ -464,9 +464,12 @@ static bool mt6797_join_rsn_mfp(const u8 *body, unsigned int bytes)
+ 		return false;
+ 	akm = body[17];
+ 	capabilities = mt6797_join_le16(body + 18);
+-	/* SAE without protection is the access point's to refuse. */
++	/* SAE without protection is the access point's to refuse. Bit 14 is
++	 * operating channel validation, which the supplicant does; phone
++	 * hotspots offer it.
++	 */
+ 	if ((akm != 2 && akm != 4 && akm != 6 && akm != 8 && akm != 9) ||
+-	    (capabilities & ~0x00ccU))
++	    (capabilities & ~0x40ccU))
+ 		return false;
+ 	if (bytes == 20)
+ 		return true;
+-- 
+2.47.3
+
