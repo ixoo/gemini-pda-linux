@@ -1113,3 +1113,4 @@ v7.4/1102-phy-mediatek-mt6797-tphy-switch-the-left-port-to-UAR.patch
 v7.4/1103-soc-mediatek-mt6797-keep-the-modem-s-transmit-supply.patch
 v7.4/1104-arm64-dts-mediatek-gemini-leave-the-modem-off-unless-.patch
 v7.4/1105-wifi-mt6797-join-networks-with-operating-channel-val.patch
+v7.4/1106-wifi-mt6797-keep-the-country-the-owner-set.patch

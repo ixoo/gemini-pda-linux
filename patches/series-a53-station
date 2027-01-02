@@ -1076,3 +1076,4 @@ v7.4/1078-wifi-mt6797-join-networks-that-offer-fast-transition.patch
 v7.4/1079-wifi-mt6797-join-access-points-on-radar-channels.patch
 v7.4/1080-wifi-mt6797-send-at-once-on-a-quiet-link.patch
 v7.4/1105-wifi-mt6797-join-networks-with-operating-channel-val.patch
+v7.4/1106-wifi-mt6797-keep-the-country-the-owner-set.patch

@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Julien Etienne <julien.etienne@gmail.com>
+Date: Sat, 02 Jan 2027 00:03:59 -0500
+Subject: [PATCH] wifi: mt6797: keep the country the owner set
+
+At every association cfg80211 applies the country an access point
+announces. When it is another one than the owner set, the channels and
+power change under the new link, and the driver ends a link whose domain
+changes. On an open network it reports the link lost at once, which
+mac80211 shows as a disconnection with reason 4. On an encrypted one the
+last key is refused. Either way the access point lists the station, no
+address comes, and the supplicant keeps trying.
+
+The Wi-Fi only starts once the owner has set a country, so that one is
+the one to follow. Ask cfg80211 to leave the access point's alone, as
+other drivers do. It then also stops passing through the world domain at
+each disconnection.
+
+Built only. Not yet tried against such an access point.
+---
+ drivers/net/wireless/mediatek/mt6797/main.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/net/wireless/mediatek/mt6797/main.c b/drivers/net/wireless/mediatek/mt6797/main.c
+index d3e203f..7e99b71 100644
+--- a/drivers/net/wireless/mediatek/mt6797/main.c
++++ b/drivers/net/wireless/mediatek/mt6797/main.c
+@@ -3138,6 +3138,11 @@
+ 	ieee80211_hw_set(hw, SIGNAL_DBM);
+ 	SET_IEEE80211_DEV(hw, dev);
+ 	SET_IEEE80211_PERM_ADDR(hw, data + 4);
++	/* The owner sets the country before this driver loads, and the firmware
++	 * takes a domain between links only. An access point's country element
++	 * that differs would change it under a running link and end that link.
++	 */
++	hw->wiphy->regulatory_flags |= REGULATORY_COUNTRY_IE_IGNORE;
+ 	hw->queues = 4;
+ 	ieee80211_hw_set(hw, REPORTS_TX_ACK_STATUS);
+ 	/* The firmware sends the null frames and wakes for DTIMs itself. */
+-- 
+2.43.0
+
